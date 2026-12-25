@@ -23,3 +23,6 @@ shots/
 *.idsig
 *.jks
 *.keystore
+*.p12
+signing.properties
+keystore.properties

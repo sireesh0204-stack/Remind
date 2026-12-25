@@ -12,6 +12,6 @@ Follow `D:\PortfolioHub\AGENTS.md`, `D:\PortfolioHub\AI_WORKING_AGREEMENT.md`, a
 ## Project commands
 Mirror these into `hub.registry.json` so `hub.bat status` can resume this project.
 
-- Build: `.\gradlew.bat assembleDebug`
+- Build: `.\gradlew.bat assembleRelease` (debug: `.\gradlew.bat assembleDebug`)
 - Test: `.\gradlew.bat testDebugUnitTest`
-- Run / device: `adb install -r app\build\outputs\apk\debug\app-debug.apk` (requires explicit user approval per `DEPLOYER.md`)
+- Run / device: `adb install -r app\build\outputs\apk\release\app-release.apk` (requires explicit user approval per `DEPLOYER.md`)

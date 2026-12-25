@@ -1,7 +1,37 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val releaseSigningProps = Properties().apply {
+    val propsFile = rootProject.file(".local/signing/signing.properties")
+    if (propsFile.isFile) {
+        propsFile.bufferedReader(Charsets.UTF_8).use { load(it) }
+    }
+}
+
+fun signingProp(propKey: String, envKey: String): String {
+    val fromFile = releaseSigningProps.entries.firstOrNull {
+        it.key.toString().removePrefix("\uFEFF") == propKey
+    }?.value?.toString()?.trim().orEmpty()
+    return fromFile.ifEmpty { System.getenv(envKey)?.trim().orEmpty() }
+}
+
+val releaseStorePath = signingProp("storeFile", "REMIND_KEYSTORE_PATH")
+val releaseStoreFile = releaseStorePath.takeIf { it.isNotEmpty() }?.let { path ->
+    val candidate = File(path)
+    if (candidate.isAbsolute) candidate else rootProject.file(path)
+}
+val releaseStorePassword = signingProp("storePassword", "REMIND_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingProp("keyAlias", "REMIND_KEY_ALIAS")
+val releaseKeyPassword = signingProp("keyPassword", "REMIND_KEY_PASSWORD")
+val hasReleaseSigning = releaseStoreFile?.isFile == true &&
+    releaseStorePassword.isNotBlank() &&
+    releaseKeyAlias.isNotBlank() &&
+    releaseKeyPassword.isNotBlank()
 
 android {
     namespace = "com.portfolio.remind"
@@ -13,7 +43,7 @@ android {
         minSdk = 31
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -34,10 +64,25 @@ android {
         jvmTarget = "17"
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
+            isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -81,4 +126,17 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.5.2")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+tasks.matching {
+    it.name == "assembleRelease" || it.name == "bundleRelease" || it.name == "packageRelease"
+}.configureEach {
+    doFirst {
+        if (!hasReleaseSigning) {
+            throw GradleException(
+                "Release signing is not configured. Create .local/signing/signing.properties " +
+                    "(or set REMIND_KEYSTORE_PATH, REMIND_KEYSTORE_PASSWORD, REMIND_KEY_ALIAS, REMIND_KEY_PASSWORD).",
+            )
+        }
+    }
 }
