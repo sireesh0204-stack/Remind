@@ -8,3 +8,4 @@
 | `2abc434` | Recurring reminders (DB v2), 3-way notes, side-button release, branded icon (`120/120` + `3/3` API 35) | `gate: pass` \| `review: done` (Opus 5.5 APPROVE) |
 | `cd07f04` | Two-stage auto-save (5s pre-speech, 1.8s post-speech), remove Done in live mode (`122/122` tests) | `gate: pass` \| `review: not required` |
 | `56e6a8d` | Tune post-speech auto-save pause to 3.0s (`122/122` tests) | `gate: pass` \| `review: not required` |
+| `d0c28ec` | Set final post-speech auto-save pause to 2.0s (`122/122` tests) | `gate: pass` \| `review: not required` |
