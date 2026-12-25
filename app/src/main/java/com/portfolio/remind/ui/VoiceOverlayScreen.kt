@@ -110,7 +110,6 @@ sealed interface VoiceOverlayState {
 @Composable
 fun VoiceOverlayScreen(
     state: VoiceOverlayState,
-    launchedFromAssist: Boolean = false,
     onStopAndSave: () -> Unit,
     onRetry: () -> Unit,
     onQuickAssignTime: (reminderId: Long, triggerAtMillis: Long) -> Unit,
@@ -211,46 +210,51 @@ fun VoiceOverlayScreen(
                             textAlign = TextAlign.Center,
                         )
                         Text(
-                            text = when {
-                                launchedFromAssist && state.isCloudWavMode ->
-                                    "Release Side button, pause 5s, or tap Stop & Send"
-                                launchedFromAssist ->
-                                    "Release Side button, pause 5s, or tap Done"
-                                state.isCloudWavMode ->
-                                    "Pause 5s, or tap Stop & Send"
-                                else ->
-                                    "Pause 5s, or tap Done"
+                            text = if (state.isCloudWavMode) {
+                                "Saves after a brief pause, or tap Stop & Send"
+                            } else {
+                                "Auto-saves right after you finish speaking"
                             },
                             fontSize = 12.sp,
                             color = colors.onSurfaceVariant,
                             textAlign = TextAlign.Center,
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
+                        if (state.isCloudWavMode) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = onClose,
+                                    modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                                    shape = RoundedCornerShape(16.dp),
+                                ) {
+                                    Text("Cancel", fontWeight = FontWeight.SemiBold)
+                                }
+                                Button(
+                                    onClick = onStopAndSave,
+                                    modifier = Modifier.weight(1.3f).heightIn(min = 52.dp),
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.primary,
+                                        contentColor = colors.onPrimary,
+                                    ),
+                                ) {
+                                    Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "Stop & Send",
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
+                        } else {
                             OutlinedButton(
                                 onClick = onClose,
-                                modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                                 shape = RoundedCornerShape(16.dp),
                             ) {
                                 Text("Cancel", fontWeight = FontWeight.SemiBold)
-                            }
-                            Button(
-                                onClick = onStopAndSave,
-                                modifier = Modifier.weight(1.3f).heightIn(min = 52.dp),
-                                shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.primary,
-                                    contentColor = colors.onPrimary,
-                                ),
-                            ) {
-                                Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = if (state.isCloudWavMode) "Stop & Send" else "Done",
-                                    fontWeight = FontWeight.Bold,
-                                )
                             }
                         }
                     }

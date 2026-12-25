@@ -91,7 +91,6 @@ class VoiceOverlayActivity : ComponentActivity() {
             RemindTheme(themeMode = app.settingsRepository.current.themeMode) {
                 VoiceOverlayScreen(
                     state = uiState,
-                    launchedFromAssist = launchedFromAssist,
                     onStopAndSave = { stopCaptureAndProcess() },
                     onRetry = {
                         val pendingDraftId = (uiState as? VoiceOverlayState.MissingTime)?.reminderId
