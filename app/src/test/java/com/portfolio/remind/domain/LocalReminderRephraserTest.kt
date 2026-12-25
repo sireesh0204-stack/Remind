@@ -63,4 +63,23 @@ class LocalReminderRephraserTest {
         assertFalse(res.hasTime)
         assertEquals("Check what she asked for", res.cleanText)
     }
+
+    @Test
+    fun preservesDosageAndRatioTextWhenAnotherTimeIsPresent() {
+        val meds = LocalReminderRephraser.process(
+            rawTranscript = "Take morning 2 tablets at 8 am",
+            nowMillis = nowMillis,
+            zoneId = zone,
+        )
+        assertTrue(meds.hasTime)
+        assertEquals("Take morning 2 tablets", meds.cleanText)
+
+        val ratio = LocalReminderRephraser.process(
+            rawTranscript = "Prepare 1:1 notes tomorrow",
+            nowMillis = nowMillis,
+            zoneId = zone,
+        )
+        assertTrue(ratio.hasTime)
+        assertEquals("Prepare 1:1 notes", ratio.cleanText)
+    }
 }

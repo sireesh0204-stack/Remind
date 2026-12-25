@@ -46,6 +46,7 @@ class SettingsRepository internal constructor(
         refreshKeyStatesAsync()
     }
 
+    @Synchronized
     fun update(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
         save(next)
@@ -211,7 +212,10 @@ class SettingsRepository internal constructor(
         }
     }
 
-    fun removeProviderKey(providerId: String) {
+    fun removeProviderKey(
+        providerId: String,
+        onDone: (Boolean) -> Unit = {},
+    ) {
         secretExecutor.execute {
             val ok = secretStore.removeProviderKey(providerId)
             if (ok) {
@@ -223,6 +227,7 @@ class SettingsRepository internal constructor(
                     _providerHasKey.value - providerId
                 }
             }
+            onDone(ok)
         }
     }
 

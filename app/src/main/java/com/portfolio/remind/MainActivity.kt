@@ -1,6 +1,7 @@
 package com.portfolio.remind
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -8,21 +9,28 @@ import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.portfolio.remind.ui.HomeScreen
 import com.portfolio.remind.ui.QuickFixSheet
 import com.portfolio.remind.ui.RemindViewModel
 import com.portfolio.remind.ui.SettingsScreen
 import com.portfolio.remind.ui.VoiceOverlayActivity
 import com.portfolio.remind.ui.theme.RemindTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
@@ -52,6 +60,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             handleIncomingIntent(intent)
@@ -68,15 +77,27 @@ class MainActivity : ComponentActivity() {
             val secretSaveError by viewModel.secretSaveError.collectAsState()
             val busyProviderId by viewModel.busyProviderId.collectAsState()
             val providerStatusBanner by viewModel.providerStatusBanner.collectAsState()
+            val uiNotice by viewModel.uiNotice.collectAsState()
+            val homeListState = rememberLazyListState()
 
-            val editingReminder = nav.editingReminderId?.let { id ->
+            val editingId = nav.editingReminderId
+            val editingReminder = editingId?.let { id ->
                 reminders.firstOrNull { it.id == id }
             }
 
-            RemindTheme(themeMode = settings.themeMode) {
-                BackHandler(enabled = nav.showSettings) {
-                    viewModel.closeSettings()
+            LaunchedEffect(uiNotice) {
+                val msg = uiNotice ?: return@LaunchedEffect
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                viewModel.consumeUiNotice()
+            }
+
+            LaunchedEffect(nav.showQuickSheet, editingId, editingReminder) {
+                if (nav.showQuickSheet && editingId != null && editingReminder == null) {
+                    viewModel.closeQuickSheet()
                 }
+            }
+
+            RemindTheme(themeMode = settings.themeMode) {
                 if (nav.showSettings) {
                     SettingsScreen(
                         settings = settings,
@@ -91,7 +112,9 @@ class MainActivity : ComponentActivity() {
                         onSetUseDifferentRewriteProvider = { viewModel.setUseDifferentRewriteProvider(it) },
                         onUpsertProvider = { profile, active -> viewModel.upsertProvider(profile, active) },
                         onRemoveProvider = { viewModel.removeProvider(it) },
-                        onSaveKeyAndFetch = { profile, key, forVoice -> viewModel.saveKeyAndFetchModels(profile, key, forVoice) },
+                        onSaveKeyAndFetch = { profile, key, forVoice, onSaved ->
+                            viewModel.saveKeyAndFetchModels(profile, key, forVoice, onSaved)
+                        },
                         onClearProviderKey = { viewModel.clearProviderKey(it) },
                         onTestGeminiLiveWs = { viewModel.testGeminiLiveHandshake(it) },
                         onDismissBanner = { viewModel.dismissProviderBanner() },
@@ -105,6 +128,7 @@ class MainActivity : ComponentActivity() {
                     HomeScreen(
                         reminders = reminders,
                         filter = filter,
+                        listState = homeListState,
                         onFilterChange = { viewModel.setFilter(it) },
                         onSpeakClick = {
                             startActivity(VoiceOverlayActivity.createLaunchIntent(this))
@@ -117,24 +141,32 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                if (nav.showQuickSheet) {
+                if (nav.showQuickSheet && (editingId == null || editingReminder != null)) {
                     QuickFixSheet(
                         initialReminder = editingReminder,
                         defaultRingtoneUri = settings.defaultRingtoneUri,
                         defaultRingtoneTitle = settings.defaultRingtoneTitle,
                         selectedRingtoneUri = nav.pendingRingtoneUri,
                         selectedRingtoneTitle = nav.pendingRingtoneTitle,
+                        hasPickedRingtone = nav.hasPickedRingtone,
                         onPickRingtone = {
                             launchRingtonePicker(
                                 isDefault = false,
-                                currentUri = nav.pendingRingtoneUri
-                                    ?: editingReminder?.ringtoneUri
-                                    ?: settings.defaultRingtoneUri,
+                                currentUri = if (nav.hasPickedRingtone) {
+                                    nav.pendingRingtoneUri
+                                } else {
+                                    editingReminder?.ringtoneUri ?: settings.defaultRingtoneUri
+                                },
                             )
                         },
                         onDismiss = { viewModel.closeQuickSheet() },
                         onSave = { cleanText, triggerAtMillis, ringtoneUri, ringtoneTitle ->
                             if (triggerAtMillis != null && !NotificationManagerCompat.from(this).areNotificationsEnabled()) {
+                                Toast.makeText(
+                                    this,
+                                    "Notifications are disabled — allow them so alarms can alert you.",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
                                 requestNotificationPermission()
                             }
                             viewModel.saveReminder(
@@ -167,9 +199,13 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         val targetId = intent?.getLongExtra(EXTRA_OPEN_REMINDER_ID, -1L) ?: -1L
         if (targetId > 0) {
-            val found = viewModel.getReminderById(targetId)
-            if (found != null) {
-                viewModel.openEditSheet(found)
+            lifecycleScope.launch {
+                val found = withContext(Dispatchers.IO) {
+                    viewModel.getReminderById(targetId)
+                }
+                if (found != null) {
+                    viewModel.openEditSheet(found)
+                }
             }
         }
     }
@@ -185,7 +221,16 @@ class MainActivity : ComponentActivity() {
                 putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, Uri.parse(currentUri))
             }
         }
-        ringtonePickerLauncher.launch(picker)
+        runCatching {
+            ringtonePickerLauncher.launch(picker)
+        }.onFailure { err ->
+            val msg = if (err is ActivityNotFoundException) {
+                "No alarm ringtone picker available on this device."
+            } else {
+                "Could not open ringtone picker."
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun promptNotificationsOnFirstLaunch() {

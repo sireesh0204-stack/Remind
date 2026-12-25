@@ -1,5 +1,6 @@
 package com.portfolio.remind.ui
 
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.NotificationManager
 import android.content.Context
@@ -8,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -76,13 +79,17 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -122,7 +129,7 @@ fun SettingsScreen(
     onSetUseDifferentRewriteProvider: (Boolean) -> Unit,
     onUpsertProvider: (ApiProviderProfile, Boolean) -> Unit,
     onRemoveProvider: (String) -> Unit,
-    onSaveKeyAndFetch: (profile: ApiProviderProfile, rawKey: String, forVoice: Boolean) -> Unit,
+    onSaveKeyAndFetch: (profile: ApiProviderProfile, rawKey: String, forVoice: Boolean, onSaved: (Boolean) -> Unit) -> Unit,
     onClearProviderKey: (String) -> Unit,
     onTestGeminiLiveWs: (ApiProviderProfile) -> Unit,
     onDismissBanner: () -> Unit,
@@ -130,6 +137,8 @@ fun SettingsScreen(
     onRequestNotifications: () -> Unit,
     onBack: () -> Unit,
 ) {
+    BackHandler(enabled = true) { onBack() }
+
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val colors = remindColors()
@@ -154,10 +163,16 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    var expandedVoiceProviderId by remember { mutableStateOf<String?>(settings.activeVoiceProviderId) }
-    var expandedRewriteProviderId by remember { mutableStateOf<String?>(settings.activeRewriteProviderId) }
-    var showAddProviderDialog by remember { mutableStateOf(false) }
-    var editingProvider by remember { mutableStateOf<ApiProviderProfile?>(null) }
+    var expandedVoiceProviderId by rememberSaveable { mutableStateOf<String?>(settings.activeVoiceProviderId) }
+    var expandedRewriteProviderId by rememberSaveable { mutableStateOf<String?>(settings.activeRewriteProviderId) }
+    var showAddProviderDialog by rememberSaveable { mutableStateOf(false) }
+    var editingProviderId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDeleteProviderId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingClearKeyProviderId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val editingProvider = editingProviderId?.let { id -> settings.providers.firstOrNull { it.id == id } }
+    val pendingDeleteProvider = pendingDeleteProviderId?.let { id -> settings.providers.firstOrNull { it.id == id } }
+    val pendingClearKeyProvider = pendingClearKeyProviderId?.let { id -> settings.providers.firstOrNull { it.id == id } }
 
     val voiceProviders = remember(settings.providers) {
         settings.providers.filter { p ->
@@ -182,6 +197,7 @@ fun SettingsScreen(
             .background(colors.background)
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
+            .windowInsetsPadding(WindowInsets.displayCutout)
             .imePadding(),
     ) {
         Row(
@@ -235,12 +251,12 @@ fun SettingsScreen(
                                 color = if (isErr) colors.error else colors.success,
                                 modifier = Modifier.weight(1f),
                             )
-                            IconButton(onClick = onDismissBanner, modifier = Modifier.size(28.dp)) {
+                            IconButton(onClick = onDismissBanner, modifier = Modifier.size(48.dp)) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Dismiss",
                                     tint = if (isErr) colors.error else colors.success,
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(18.dp),
                                 )
                             }
                         }
@@ -286,10 +302,7 @@ fun SettingsScreen(
                         buttonLabel = if (batteryUnrestricted) "Active" else "Fix",
                         ok = batteryUnrestricted,
                     ) {
-                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                            data = Uri.parse("package:${context.packageName}")
-                        }
-                        openSettingsIntent(context, intent)
+                        requestIgnoreBatteryOptimizations(context)
                     }
                     ActionRow(
                         title = "Notification Permission",
@@ -336,6 +349,11 @@ fun SettingsScreen(
                             val decryptFailed = profile.id in decryptFailedProviders
                             val isBusy = busyProviderId == profile.id
 
+                            val defaultVoiceModelId = when {
+                                isLocal -> ApiProviderProfile.LOCAL_VOICE_MODEL_ID
+                                profile.id == ApiProviderProfile.DEFAULT_GEMINI_ID -> ApiProviderProfile.DEFAULT_VOICE_MODEL_ID
+                                else -> profile.voiceModels.firstOrNull()?.id.orEmpty()
+                            }
                             ProviderAccordionCard(
                                 profile = profile,
                                 isActive = isActive,
@@ -346,24 +364,36 @@ fun SettingsScreen(
                                 subtitle = if (isLocal) {
                                     "Free · On-device speech (${if (onDeviceSpeechReady) "Available" else "Fallback"})"
                                 } else {
-                                    "${profile.voiceModels.size} transcribe models"
+                                    pluralModelCount(profile.voiceModels.size, "transcribe")
                                 },
                                 canDelete = !ApiProviderProfile.isBuiltInId(profile.id),
                                 onToggleExpand = {
                                     expandedVoiceProviderId = if (isExpanded) null else profile.id
-                                    if (!isActive) {
-                                        val firstModel = when {
-                                            isLocal -> ApiProviderProfile.LOCAL_VOICE_MODEL_ID
-                                            profile.id == ApiProviderProfile.DEFAULT_GEMINI_ID -> ApiProviderProfile.DEFAULT_VOICE_MODEL_ID
-                                            else -> profile.voiceModels.firstOrNull()?.id.orEmpty()
-                                        }
-                                        if (firstModel.isNotEmpty()) {
-                                            onSelectVoiceModel(profile.id, firstModel)
-                                        }
-                                    }
                                 },
-                                onDelete = { onRemoveProvider(profile.id) },
+                                onDelete = { pendingDeleteProviderId = profile.id },
                             ) {
+                                if (!isActive) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (defaultVoiceModelId.isNotEmpty()) {
+                                                onSelectVoiceModel(profile.id, defaultVoiceModelId)
+                                            }
+                                        },
+                                        enabled = !anyBusy && defaultVoiceModelId.isNotEmpty() && (isLocal || hasKey),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    ) {
+                                        Text(
+                                            text = if (isLocal || hasKey) {
+                                                "Use ${profile.name} for Transcribe"
+                                            } else {
+                                                "Save API key to activate"
+                                            },
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
                                 if (isLocal) {
                                     StatusLine(
                                         title = "Android On-Device Speech",
@@ -379,9 +409,11 @@ fun SettingsScreen(
                                         hasKey = hasKey,
                                         decryptFailed = decryptFailed,
                                         anyBusy = anyBusy,
-                                        onSaveAndFetch = { key -> onSaveKeyAndFetch(profile, key, true) },
-                                        onClearKey = { onClearProviderKey(profile.id) },
-                                        onEditEndpoint = { editingProvider = profile },
+                                        onSaveAndFetch = { key, onSaved ->
+                                            onSaveKeyAndFetch(profile, key, true, onSaved)
+                                        },
+                                        onClearKey = { pendingClearKeyProviderId = profile.id },
+                                        onEditEndpoint = { editingProviderId = profile.id },
                                         onTestLiveWs = if (profile.type == ApiProviderType.GEMINI) {
                                             { onTestGeminiLiveWs(profile) }
                                         } else {
@@ -389,19 +421,14 @@ fun SettingsScreen(
                                         },
                                     )
 
-                                    val defaultVoiceId = if (profile.type == ApiProviderType.GEMINI) {
-                                        ApiProviderProfile.DEFAULT_VOICE_MODEL_ID
-                                    } else {
-                                        profile.voiceModels.firstOrNull()?.id.orEmpty()
-                                    }
-                                    val orderedVoiceModels = remember(profile, defaultVoiceId) {
-                                        ModelDropdownHelper.buildVoiceModels(profile, defaultVoiceId)
+                                    val orderedVoiceModels = remember(profile, defaultVoiceModelId) {
+                                        ModelDropdownHelper.buildVoiceModels(profile, defaultVoiceModelId)
                                     }
                                     ModelDropdownPicker(
                                         pickerTitle = "${profile.name} Transcribe Models",
                                         searchPlaceholder = "Search transcribe models...",
-                                        selectedModelId = if (isActive) settings.activeVoiceModelId else defaultVoiceId,
-                                        defaultModelId = defaultVoiceId,
+                                        selectedModelId = if (isActive) settings.activeVoiceModelId else defaultVoiceModelId,
+                                        defaultModelId = defaultVoiceModelId,
                                         models = orderedVoiceModels,
                                         showTransportBadge = true,
                                         emptyHint = "Save key & fetch models",
@@ -424,148 +451,175 @@ fun SettingsScreen(
                         onCheckedChange = { c -> onUpdateSettings { it.copy(clearSentenceRewrite = c) } },
                     )
 
-                    Row(
+                    val rewriteEnabled = settings.clearSentenceRewrite
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.surfaceLow)
-                            .clickable {
-                                val next = !settings.useDifferentRewriteProvider
-                                onSetUseDifferentRewriteProvider(next)
-                                if (next) expandedRewriteProviderId = settings.activeRewriteProviderId
-                            }
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .graphicsLayer { alpha = if (rewriteEnabled) 1f else 0.45f },
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Checkbox(
-                            checked = settings.useDifferentRewriteProvider,
-                            onCheckedChange = { checked ->
-                                onSetUseDifferentRewriteProvider(checked)
-                                if (checked) expandedRewriteProviderId = settings.activeRewriteProviderId
-                            },
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Use a different provider for Rewrite",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.onSurface,
-                            )
-                            Text(
-                                text = if (settings.useDifferentRewriteProvider) {
-                                    "Pick any provider below with its own API key"
-                                } else {
-                                    "Reusing ${activeVoiceProvider?.name ?: "Voice"} provider & key"
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.surfaceLow)
+                                .clickable(enabled = rewriteEnabled) {
+                                    val next = !settings.useDifferentRewriteProvider
+                                    onSetUseDifferentRewriteProvider(next)
+                                    if (next) expandedRewriteProviderId = settings.activeRewriteProviderId
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = settings.useDifferentRewriteProvider,
+                                enabled = rewriteEnabled,
+                                onCheckedChange = { checked ->
+                                    onSetUseDifferentRewriteProvider(checked)
+                                    if (checked) expandedRewriteProviderId = settings.activeRewriteProviderId
                                 },
-                                fontSize = 11.sp,
-                                color = colors.onSurfaceVariant,
                             )
-                        }
-                    }
-
-                    if (!settings.useDifferentRewriteProvider) {
-                        val shared = activeVoiceProvider
-                        if (shared != null) {
-                            if (shared.type == ApiProviderType.LOCAL_ON_DEVICE) {
-                                StatusLine("Offline Rule Rephraser", "Always ready (< 5ms)", ok = true)
-                            } else {
-                                val defaultRewriteId = if (shared.type == ApiProviderType.GEMINI) {
-                                    ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID
-                                } else {
-                                    shared.rewriteModels.firstOrNull()?.id.orEmpty()
-                                }
-                                val orderedRewriteModels = remember(shared, defaultRewriteId) {
-                                    ModelDropdownHelper.buildRewriteModels(shared, defaultRewriteId)
-                                }
-                                val selectedRewriteId = if (
-                                    settings.activeRewriteProviderId == shared.id &&
-                                    orderedRewriteModels.any { it.id == settings.activeRewriteModelId }
-                                ) {
-                                    settings.activeRewriteModelId
-                                } else {
-                                    defaultRewriteId
-                                }
-                                ModelDropdownPicker(
-                                    pickerTitle = "${shared.name} Rewrite Models",
-                                    searchPlaceholder = "Search rewrite models...",
-                                    selectedModelId = selectedRewriteId,
-                                    defaultModelId = defaultRewriteId,
-                                    models = orderedRewriteModels,
-                                    showTransportBadge = false,
-                                    emptyHint = "No rewrite models on ${shared.name}",
-                                    onSelectModel = { modelId -> onSelectRewriteModel(shared.id, modelId) },
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Use a different provider for Rewrite",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurface,
+                                )
+                                Text(
+                                    text = if (settings.useDifferentRewriteProvider) {
+                                        "Pick any provider below with its own API key"
+                                    } else {
+                                        "Reusing ${activeVoiceProvider?.name ?: "Voice"} provider & key"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = colors.onSurfaceVariant,
                                 )
                             }
                         }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            rewriteProviders.forEach { profile ->
-                                val isActive = settings.activeRewriteProviderId == profile.id
-                                val isExpanded = expandedRewriteProviderId == profile.id
-                                val isLocal = profile.type == ApiProviderType.LOCAL_ON_DEVICE
-                                val hasKey = providerHasKey[profile.id] == true
-                                val decryptFailed = profile.id in decryptFailedProviders
-                                val isBusy = busyProviderId == profile.id
 
-                                ProviderAccordionCard(
-                                    profile = profile,
-                                    isActive = isActive,
-                                    isExpanded = isExpanded,
-                                    hasKey = hasKey,
-                                    isBusy = isBusy,
-                                    anyBusy = anyBusy,
-                                    subtitle = if (isLocal) {
-                                        "Free · Rule rephraser (< 5ms)"
+                        if (!settings.useDifferentRewriteProvider) {
+                            val shared = activeVoiceProvider
+                            if (shared != null) {
+                                if (shared.type == ApiProviderType.LOCAL_ON_DEVICE) {
+                                    StatusLine("Offline Rule Rephraser", "Always ready (< 5ms)", ok = true)
+                                } else {
+                                    val defaultRewriteId = if (shared.type == ApiProviderType.GEMINI) {
+                                        ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID
                                     } else {
-                                        "${profile.rewriteModels.size} rewrite models"
-                                    },
-                                    canDelete = !ApiProviderProfile.isBuiltInId(profile.id),
-                                    onToggleExpand = {
-                                        expandedRewriteProviderId = if (isExpanded) null else profile.id
-                                        if (!isActive) {
-                                            val firstModel = when {
-                                                isLocal -> ApiProviderProfile.LOCAL_REWRITE_MODEL_ID
-                                                profile.id == ApiProviderProfile.DEFAULT_GEMINI_ID -> ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID
-                                                else -> profile.rewriteModels.firstOrNull()?.id.orEmpty()
-                                            }
-                                            if (firstModel.isNotEmpty()) {
-                                                onSelectRewriteModel(profile.id, firstModel)
-                                            }
-                                        }
-                                    },
-                                    onDelete = { onRemoveProvider(profile.id) },
-                                ) {
-                                    if (isLocal) {
-                                        StatusLine("Offline Rule Rephraser", "Always ready (< 5ms)", ok = true)
+                                        shared.rewriteModels.firstOrNull()?.id.orEmpty()
+                                    }
+                                    val orderedRewriteModels = remember(shared, defaultRewriteId) {
+                                        ModelDropdownHelper.buildRewriteModels(shared, defaultRewriteId)
+                                    }
+                                    val selectedRewriteId = if (
+                                        settings.activeRewriteProviderId == shared.id &&
+                                        orderedRewriteModels.any { it.id == settings.activeRewriteModelId }
+                                    ) {
+                                        settings.activeRewriteModelId
                                     } else {
-                                        InlineCloudProviderConfig(
-                                            profile = profile,
-                                            hasKey = hasKey,
-                                            decryptFailed = decryptFailed,
-                                            anyBusy = anyBusy,
-                                            onSaveAndFetch = { key -> onSaveKeyAndFetch(profile, key, false) },
-                                            onClearKey = { onClearProviderKey(profile.id) },
-                                            onEditEndpoint = { editingProvider = profile },
-                                            onTestLiveWs = null,
-                                        )
-                                        val defaultRewriteId = if (profile.type == ApiProviderType.GEMINI) {
-                                            ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID
+                                        defaultRewriteId
+                                    }
+                                    ModelDropdownPicker(
+                                        pickerTitle = "${shared.name} Rewrite Models",
+                                        searchPlaceholder = "Search rewrite models...",
+                                        selectedModelId = selectedRewriteId,
+                                        defaultModelId = defaultRewriteId,
+                                        models = orderedRewriteModels,
+                                        showTransportBadge = false,
+                                        emptyHint = "No rewrite models on ${shared.name}",
+                                        enabled = rewriteEnabled,
+                                        onSelectModel = { modelId -> onSelectRewriteModel(shared.id, modelId) },
+                                    )
+                                }
+                            }
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                rewriteProviders.forEach { profile ->
+                                    val isActive = settings.activeRewriteProviderId == profile.id
+                                    val isExpanded = expandedRewriteProviderId == profile.id
+                                    val isLocal = profile.type == ApiProviderType.LOCAL_ON_DEVICE
+                                    val hasKey = providerHasKey[profile.id] == true
+                                    val decryptFailed = profile.id in decryptFailedProviders
+                                    val isBusy = busyProviderId == profile.id
+                                    val defaultRewriteModelId = when {
+                                        isLocal -> ApiProviderProfile.LOCAL_REWRITE_MODEL_ID
+                                        profile.id == ApiProviderProfile.DEFAULT_GEMINI_ID -> ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID
+                                        else -> profile.rewriteModels.firstOrNull()?.id.orEmpty()
+                                    }
+
+                                    ProviderAccordionCard(
+                                        profile = profile,
+                                        isActive = isActive,
+                                        isExpanded = isExpanded,
+                                        hasKey = hasKey,
+                                        isBusy = isBusy,
+                                        anyBusy = anyBusy,
+                                        subtitle = if (isLocal) {
+                                            "Free · Rule rephraser (< 5ms)"
                                         } else {
-                                            profile.rewriteModels.firstOrNull()?.id.orEmpty()
+                                            pluralModelCount(profile.rewriteModels.size, "rewrite")
+                                        },
+                                        canDelete = !ApiProviderProfile.isBuiltInId(profile.id),
+                                        onToggleExpand = {
+                                            if (rewriteEnabled) {
+                                                expandedRewriteProviderId = if (isExpanded) null else profile.id
+                                            }
+                                        },
+                                        onDelete = { pendingDeleteProviderId = profile.id },
+                                    ) {
+                                        if (!isActive) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    if (defaultRewriteModelId.isNotEmpty()) {
+                                                        onSelectRewriteModel(profile.id, defaultRewriteModelId)
+                                                    }
+                                                },
+                                                enabled = rewriteEnabled && !anyBusy && defaultRewriteModelId.isNotEmpty() && (isLocal || hasKey),
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                            ) {
+                                                Text(
+                                                    text = if (isLocal || hasKey) {
+                                                        "Use ${profile.name} for Rewrite"
+                                                    } else {
+                                                        "Save API key to activate"
+                                                    },
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                )
+                                            }
                                         }
-                                        val orderedRewriteModels = remember(profile, defaultRewriteId) {
-                                            ModelDropdownHelper.buildRewriteModels(profile, defaultRewriteId)
+                                        if (isLocal) {
+                                            StatusLine("Offline Rule Rephraser", "Always ready (< 5ms)", ok = true)
+                                        } else {
+                                            InlineCloudProviderConfig(
+                                                profile = profile,
+                                                hasKey = hasKey,
+                                                decryptFailed = decryptFailed,
+                                                anyBusy = anyBusy || !rewriteEnabled,
+                                                onSaveAndFetch = { key, onSaved ->
+                                                    onSaveKeyAndFetch(profile, key, false, onSaved)
+                                                },
+                                                onClearKey = { pendingClearKeyProviderId = profile.id },
+                                                onEditEndpoint = { editingProviderId = profile.id },
+                                                onTestLiveWs = null,
+                                            )
+                                            val orderedRewriteModels = remember(profile, defaultRewriteModelId) {
+                                                ModelDropdownHelper.buildRewriteModels(profile, defaultRewriteModelId)
+                                            }
+                                            ModelDropdownPicker(
+                                                pickerTitle = "${profile.name} Rewrite Models",
+                                                searchPlaceholder = "Search rewrite models...",
+                                                selectedModelId = if (isActive) settings.activeRewriteModelId else defaultRewriteModelId,
+                                                defaultModelId = defaultRewriteModelId,
+                                                models = orderedRewriteModels,
+                                                showTransportBadge = false,
+                                                emptyHint = "Save key & fetch models",
+                                                enabled = rewriteEnabled,
+                                                onSelectModel = { modelId -> onSelectRewriteModel(profile.id, modelId) },
+                                            )
                                         }
-                                        ModelDropdownPicker(
-                                            pickerTitle = "${profile.name} Rewrite Models",
-                                            searchPlaceholder = "Search rewrite models...",
-                                            selectedModelId = if (isActive) settings.activeRewriteModelId else defaultRewriteId,
-                                            defaultModelId = defaultRewriteId,
-                                            models = orderedRewriteModels,
-                                            showTransportBadge = false,
-                                            emptyHint = "Save key & fetch models",
-                                            onSelectModel = { modelId -> onSelectRewriteModel(profile.id, modelId) },
-                                        )
                                     }
                                 }
                             }
@@ -593,20 +647,24 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Row(
+                                modifier = Modifier.weight(1f),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
                                 Icon(Icons.Rounded.MusicNote, contentDescription = null, tint = colors.primary)
-                                Column {
+                                Column(modifier = Modifier.weight(1f, fill = false)) {
                                     Text("Default Alarm Ringtone", fontSize = 12.sp, color = colors.onSurfaceVariant)
                                     Text(
                                         text = settings.defaultRingtoneTitle,
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = colors.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
+                            Spacer(Modifier.width(8.dp))
                             Text("Choose", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.primary)
                         }
                     }
@@ -680,10 +738,52 @@ fun SettingsScreen(
     editingProvider?.let { target ->
         ProviderEditorDialog(
             initial = target,
-            onDismiss = { editingProvider = null },
+            onDismiss = { editingProviderId = null },
             onSave = { name, url ->
                 onUpsertProvider(target.copy(name = name, baseUrl = url), false)
-                editingProvider = null
+                editingProviderId = null
+            },
+        )
+    }
+
+    pendingDeleteProvider?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteProviderId = null },
+            title = { Text("Remove ${target.name}?") },
+            text = { Text("This deletes the custom provider and its saved API key.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onRemoveProvider(target.id)
+                    pendingDeleteProviderId = null
+                }) {
+                    Text("Remove", color = colors.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteProviderId = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    pendingClearKeyProvider?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingClearKeyProviderId = null },
+            title = { Text("Clear API key?") },
+            text = { Text("Remove the encrypted API key stored for ${target.name}?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onClearProviderKey(target.id)
+                    pendingClearKeyProviderId = null
+                }) {
+                    Text("Clear key", color = colors.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingClearKeyProviderId = null }) {
+                    Text("Cancel")
+                }
             },
         )
     }
@@ -743,6 +843,7 @@ private fun ProviderAccordionCard(
                             color = colors.onSurface,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                         if (isActive) {
                             Surface(color = colors.primary, shape = RoundedCornerShape(999.dp)) {
@@ -770,7 +871,8 @@ private fun ProviderAccordionCard(
                                 modifier = Modifier
                                     .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(colors.success),
+                                    .background(colors.success)
+                                    .semantics { contentDescription = "API key saved" },
                             )
                         }
                     }
@@ -792,12 +894,12 @@ private fun ProviderAccordionCard(
                         Spacer(Modifier.width(6.dp))
                     }
                     if (canDelete) {
-                        IconButton(onClick = onDelete, enabled = !anyBusy, modifier = Modifier.size(32.dp)) {
+                        IconButton(onClick = onDelete, enabled = !anyBusy, modifier = Modifier.size(48.dp)) {
                             Icon(
                                 imageVector = Icons.Rounded.DeleteOutline,
                                 contentDescription = "Remove provider",
                                 tint = colors.error,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                     }
@@ -831,13 +933,14 @@ private fun ProviderAccordionCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InlineCloudProviderConfig(
     profile: ApiProviderProfile,
     hasKey: Boolean,
     decryptFailed: Boolean,
     anyBusy: Boolean,
-    onSaveAndFetch: (String) -> Unit,
+    onSaveAndFetch: (rawKey: String, onSaved: (Boolean) -> Unit) -> Unit,
     onClearKey: () -> Unit,
     onEditEndpoint: () -> Unit,
     onTestLiveWs: (() -> Unit)?,
@@ -861,16 +964,19 @@ private fun InlineCloudProviderConfig(
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(6.dp))
-            Text(
-                text = "Edit URL",
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (anyBusy) colors.onSurfaceVariant else colors.primary,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(enabled = !anyBusy, onClick = onEditEndpoint)
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-            )
+            TextButton(
+                onClick = onEditEndpoint,
+                enabled = !anyBusy,
+                modifier = Modifier.heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    text = "Edit URL",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (anyBusy) colors.onSurfaceVariant else colors.primary,
+                )
+            }
         }
 
         if (decryptFailed) {
@@ -912,21 +1018,24 @@ private fun InlineCloudProviderConfig(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Button(
                 onClick = {
                     val toSave = keyDraft
-                    onSaveAndFetch(toSave)
-                    if (toSave.isNotBlank()) keyDraft = ""
+                    onSaveAndFetch(toSave) { ok ->
+                        if (ok && toSave.isNotBlank() && keyDraft == toSave) {
+                            keyDraft = ""
+                        }
+                    }
                 },
                 enabled = !anyBusy && (keyDraft.isNotBlank() || hasKey),
                 shape = RoundedCornerShape(12.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.heightIn(min = 48.dp),
             ) {
                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(5.dp))
@@ -941,9 +1050,10 @@ private fun InlineCloudProviderConfig(
                     onClick = onTestLiveWs,
                     enabled = !anyBusy && hasKey,
                     shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Test Live WS", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Test Live WS", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
             if (hasKey) {
@@ -951,9 +1061,10 @@ private fun InlineCloudProviderConfig(
                     onClick = onClearKey,
                     enabled = !anyBusy,
                     shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Clear", fontSize = 11.sp, color = colors.error)
+                    Text("Clear", fontSize = 12.sp, color = colors.error)
                 }
             }
         }
@@ -970,6 +1081,7 @@ private fun ModelDropdownPicker(
     showTransportBadge: Boolean,
     emptyHint: String,
     onSelectModel: (String) -> Unit,
+    enabled: Boolean = true,
 ) {
     val colors = remindColors()
     var expanded by remember { mutableStateOf(false) }
@@ -981,7 +1093,7 @@ private fun ModelDropdownPicker(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(enabled = models.isNotEmpty()) {
+            .clickable(enabled = enabled && models.isNotEmpty()) {
                 searchQuery = ""
                 expanded = true
             },
@@ -1040,7 +1152,7 @@ private fun ModelDropdownPicker(
             Icon(
                 imageVector = Icons.Rounded.KeyboardArrowDown,
                 contentDescription = "Choose model",
-                tint = colors.onSurfaceVariant,
+                tint = colors.onSurfaceVariant.copy(alpha = if (models.isEmpty() || !enabled) 0.35f else 1f),
             )
         }
     }
@@ -1056,8 +1168,10 @@ private fun ModelDropdownPicker(
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 18.dp)
-                    .imePadding(),
+                    .windowInsetsPadding(WindowInsets.displayCutout)
+                    .imePadding()
+                    .padding(horizontal = 18.dp, vertical = 16.dp)
+                    .heightIn(max = 460.dp),
                 color = colors.surfaceCard,
                 shape = RoundedCornerShape(22.dp),
                 border = BorderStroke(1.dp, colors.outlineVariant),
@@ -1076,8 +1190,11 @@ private fun ModelDropdownPicker(
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
                             color = colors.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
-                        IconButton(onClick = { expanded = false }, modifier = Modifier.size(32.dp)) {
+                        IconButton(onClick = { expanded = false }, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Rounded.Close, contentDescription = "Close", tint = colors.onSurfaceVariant)
                         }
                     }
@@ -1087,85 +1204,118 @@ private fun ModelDropdownPicker(
                         onValueChange = { searchQuery = it },
                         placeholder = { Text(searchPlaceholder, fontSize = 13.sp) },
                         leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        trailingIcon = if (searchQuery.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { searchQuery = "" },
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                                }
+                            }
+                        } else {
+                            null
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 320.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        items(filtered, key = { it.id }) { model ->
-                            val isSelected = model.id == selectedModelId
-                            val isItemDefault = model.id == defaultModelId
-                            Surface(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        onSelectModel(model.id)
-                                        expanded = false
-                                    },
-                                color = if (isSelected) colors.primaryContainer else colors.surfaceLow,
-                                shape = RoundedCornerShape(12.dp),
-                            ) {
-                                Row(
+                    if (filtered.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (searchQuery.isBlank()) {
+                                    "No models available."
+                                } else {
+                                    "No models match \"$searchQuery\"."
+                                },
+                                fontSize = 13.sp,
+                                color = colors.onSurfaceVariant,
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            items(filtered, key = { it.id }) { model ->
+                                val isSelected = model.id == selectedModelId
+                                val isItemDefault = model.id == defaultModelId
+                                Surface(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            onSelectModel(model.id)
+                                            expanded = false
+                                        },
+                                    color = if (isSelected) colors.primaryContainer else colors.surfaceLow,
+                                    shape = RoundedCornerShape(12.dp),
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            Text(
-                                                text = model.id,
-                                                fontSize = 12.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = colors.onSurface,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                            if (isItemDefault) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
                                                 Text(
-                                                    text = "Default",
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = colors.primary,
+                                                    text = model.id,
+                                                    fontSize = 12.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = colors.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
                                                 )
+                                                if (isItemDefault) {
+                                                    Text(
+                                                        text = "Default",
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = colors.primary,
+                                                    )
+                                                }
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(
+                                                    text = model.displayName,
+                                                    fontSize = 11.sp,
+                                                    color = colors.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false),
+                                                )
+                                                if (showTransportBadge && model.voiceTransport != null) {
+                                                    Text(
+                                                        text = model.voiceTransport.badge,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = colors.success,
+                                                    )
+                                                }
                                             }
                                         }
-                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(
-                                                text = model.displayName,
-                                                fontSize = 11.sp,
-                                                color = colors.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
+                                        if (isSelected) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "Selected",
+                                                tint = colors.primary,
                                             )
-                                            if (showTransportBadge && model.voiceTransport != null) {
-                                                Text(
-                                                    text = model.voiceTransport.badge,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = colors.success,
-                                                )
-                                            }
                                         }
-                                    }
-                                    if (isSelected) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = "Selected",
-                                            tint = colors.primary,
-                                        )
                                     }
                                 }
                             }
@@ -1183,9 +1333,14 @@ private fun ProviderEditorDialog(
     onDismiss: () -> Unit,
     onSave: (name: String, baseUrl: String) -> Unit,
 ) {
-    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
-    var url by remember { mutableStateOf(initial?.baseUrl ?: "https://") }
-    var error by remember { mutableStateOf<String?>(null) }
+    var name by rememberSaveable(initial?.id) { mutableStateOf(initial?.name.orEmpty()) }
+    var url by rememberSaveable(initial?.id) { mutableStateOf(initial?.baseUrl ?: "https://") }
+    var error by rememberSaveable(initial?.id) { mutableStateOf<String?>(null) }
+    val defaultUrl = remember(initial?.id) {
+        initial?.id?.let { id ->
+            ApiProviderProfile.defaultBuiltInProviders().firstOrNull { it.id == id }?.baseUrl
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1194,7 +1349,7 @@ private fun ProviderEditorDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = { name = it; error = null },
                     label = { Text("Provider name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -1203,9 +1358,21 @@ private fun ProviderEditorDialog(
                     value = url,
                     onValueChange = { url = it; error = null },
                     label = { Text("Base URL (https://)") },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        autoCorrect = false,
+                    ),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (defaultUrl != null && url.trim() != defaultUrl) {
+                    TextButton(
+                        onClick = { url = defaultUrl; error = null },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("Reset to default URL")
+                    }
+                }
                 if (error != null) {
                     Text(error.orEmpty(), fontSize = 12.sp, color = remindColors().error)
                 }
@@ -1323,7 +1490,15 @@ private fun StatusLine(title: String, value: String, ok: Boolean) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(title, fontSize = 13.sp, color = colors.onSurface)
+        Text(
+            text = title,
+            fontSize = 13.sp,
+            color = colors.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Spacer(Modifier.width(8.dp))
         Text(
             text = value,
             fontSize = 12.sp,
@@ -1331,6 +1506,20 @@ private fun StatusLine(title: String, value: String, ok: Boolean) {
             color = if (ok) colors.success else colors.onSurfaceVariant,
         )
     }
+}
+
+private fun pluralModelCount(count: Int, kind: String): String {
+    val noun = if (count == 1) "model" else "models"
+    return "$count $kind $noun"
+}
+
+// Exact reminder alarms on Samsung One UI require unrestricted battery to avoid delayed Doze firing.
+@SuppressLint("BatteryLife")
+private fun requestIgnoreBatteryOptimizations(context: Context) {
+    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        data = Uri.parse("package:${context.packageName}")
+    }
+    openSettingsIntent(context, intent)
 }
 
 private fun readExactAlarmAllowed(context: Context): Boolean {

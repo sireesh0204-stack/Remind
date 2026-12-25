@@ -13,21 +13,35 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class LocalVoiceSpeaker(context: Context) {
 
+    private val lock = Any()
     private var ready = false
+    private var isShutdown = false
     private var pendingCall: Triple<String, Boolean, (() -> Unit)?>? = null
     private val callbacks = ConcurrentHashMap<String, () -> Unit>()
 
     private val tts: TextToSpeech = TextToSpeech(context.applicationContext) { status ->
-        if (status == TextToSpeech.SUCCESS) {
-            ready = true
-            setLanguageSafely()
-            pendingCall?.let { (text, forAlarm, onDone) ->
+        val pendingToSpeak: Triple<String, Boolean, (() -> Unit)?>?
+        val pendingToCancel: (() -> Unit)?
+        synchronized(lock) {
+            if (isShutdown) {
+                pendingToSpeak = null
+                pendingToCancel = null
                 pendingCall = null
-                speak(text, forAlarm, onDone)
+            } else if (status == TextToSpeech.SUCCESS) {
+                ready = true
+                setLanguageSafelyLocked()
+                pendingToSpeak = pendingCall
+                pendingToCancel = null
+                pendingCall = null
+            } else {
+                pendingToSpeak = null
+                pendingToCancel = pendingCall?.third
+                pendingCall = null
             }
-        } else {
-            pendingCall?.third?.invoke()
-            pendingCall = null
+        }
+        pendingToCancel?.invoke()
+        pendingToSpeak?.let { (text, forAlarm, onDone) ->
+            speak(text, forAlarm, onDone)
         }
     }.also { engine ->
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -64,10 +78,6 @@ class LocalVoiceSpeaker(context: Context) {
             onDone?.invoke()
             return
         }
-        if (!ready) {
-            pendingCall = Triple(clean, forAlarm, onDone)
-            return
-        }
         val usage = if (forAlarm) {
             AudioAttributes.USAGE_ALARM
         } else {
@@ -78,34 +88,62 @@ class LocalVoiceSpeaker(context: Context) {
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
         val id = "remind_tts_${System.nanoTime()}"
-        if (onDone != null) {
-            callbacks[id] = onDone
+        var callDoneNow = false
+        var droppedPending: (() -> Unit)? = null
+        synchronized(lock) {
+            if (isShutdown) {
+                callDoneNow = true
+            } else if (!ready) {
+                droppedPending = pendingCall?.third
+                pendingCall = Triple(clean, forAlarm, onDone)
+            } else {
+                if (onDone != null) {
+                    callbacks[id] = onDone
+                }
+                val res = runCatching {
+                    tts.setAudioAttributes(attrs)
+                    tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, id)
+                }.getOrDefault(TextToSpeech.ERROR)
+                if (res != TextToSpeech.SUCCESS) {
+                    callbacks.remove(id)
+                    callDoneNow = true
+                }
+            }
         }
-        tts.setAudioAttributes(attrs)
-        val res = tts.speak(clean, TextToSpeech.QUEUE_FLUSH, null, id)
-        if (res != TextToSpeech.SUCCESS) {
-            callbacks.remove(id)?.invoke()
+        droppedPending?.invoke()
+        if (callDoneNow) {
+            onDone?.invoke()
         }
     }
 
     fun stop() {
-        callbacks.clear()
-        try {
-            tts.stop()
-        } catch (_: Throwable) {
+        val droppedPending: (() -> Unit)?
+        synchronized(lock) {
+            droppedPending = pendingCall?.third
+            pendingCall = null
+            callbacks.clear()
+            if (!isShutdown) {
+                runCatching { tts.stop() }
+            }
         }
+        droppedPending?.invoke()
     }
 
     fun shutdown() {
-        callbacks.clear()
-        try {
-            tts.stop()
-            tts.shutdown()
-        } catch (_: Throwable) {
+        synchronized(lock) {
+            if (isShutdown) return
+            isShutdown = true
+            ready = false
+            pendingCall = null
+            callbacks.clear()
+            runCatching {
+                tts.stop()
+                tts.shutdown()
+            }
         }
     }
 
-    private fun setLanguageSafely() {
+    private fun setLanguageSafelyLocked() {
         try {
             val res = tts.setLanguage(Locale.getDefault())
             if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {

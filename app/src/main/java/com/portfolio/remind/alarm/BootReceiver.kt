@@ -22,8 +22,19 @@ class BootReceiver : BroadcastReceiver() {
             val pendingResult = goAsync()
             app.appScope.launch(Dispatchers.IO) {
                 try {
-                    val alarms = app.reminderRepository.getScheduledAlarms()
-                    app.alarmScheduler.rescheduleAll(alarms)
+                    runCatching {
+                        AlarmRingingService.restoreAlarmVolumeIfStale(app)
+                        val alarms = app.reminderRepository.getScheduledAlarms()
+                        val staggered = app.alarmScheduler.rescheduleAll(alarms)
+                        for (item in staggered) {
+                            val trigger = item.triggerAtMillis ?: continue
+                            app.reminderRepository.setAlarmTime(
+                                id = item.id,
+                                triggerAtMillis = trigger,
+                                status = item.status,
+                            )
+                        }
+                    }
                 } finally {
                     pendingResult.finish()
                 }

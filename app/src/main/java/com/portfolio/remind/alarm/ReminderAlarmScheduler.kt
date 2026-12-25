@@ -43,7 +43,11 @@ class ReminderAlarmScheduler(private val context: Context) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val info = AlarmManager.AlarmClockInfo(triggerAt, showPi)
-            alarmManager.setAlarmClock(info, firePi)
+            runCatching {
+                alarmManager.setAlarmClock(info, firePi)
+            }.onFailure {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, firePi)
+            }
         } else {
             alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAt, firePi)
         }
@@ -62,22 +66,29 @@ class ReminderAlarmScheduler(private val context: Context) {
         }
     }
 
-    fun rescheduleAll(reminders: List<ReminderItem>) {
+    fun rescheduleAll(reminders: List<ReminderItem>): List<ReminderItem> {
         val now = System.currentTimeMillis()
         var overdueIndex = 0
+        val adjusted = mutableListOf<ReminderItem>()
         for (item in reminders.sortedBy { it.triggerAtMillis ?: Long.MAX_VALUE }) {
             val trigger = item.triggerAtMillis ?: continue
             if (item.status == ReminderStatus.SCHEDULED || item.status == ReminderStatus.SNOOZED) {
-                val safeTrigger = if (trigger <= now + LocalTimeParser.MIN_FUTURE_MILLIS) {
+                val isOverdue = trigger <= now + LocalTimeParser.MIN_FUTURE_MILLIS
+                val safeTrigger = if (isOverdue) {
                     val staggered = now + 5_000L + overdueIndex * 60_000L
                     overdueIndex++
                     staggered
                 } else {
                     trigger
                 }
-                schedule(item.copy(triggerAtMillis = safeTrigger), allowImmediatePast = true)
+                val scheduledItem = item.copy(triggerAtMillis = safeTrigger)
+                schedule(scheduledItem, allowImmediatePast = true)
+                if (isOverdue) {
+                    adjusted.add(scheduledItem)
+                }
             }
         }
+        return adjusted
     }
 
     private fun buildAlarmPendingIntent(reminderId: Long): PendingIntent {

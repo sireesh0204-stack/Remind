@@ -1,9 +1,15 @@
 package com.portfolio.remind.ui
 
+import android.text.format.DateFormat
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,17 +18,22 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Mic
@@ -39,10 +50,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -92,18 +105,33 @@ fun VoiceOverlayScreen(
     onClose: () -> Unit,
 ) {
     val colors = remindColors()
+    val context = LocalContext.current
+    val is24Hour = DateFormat.is24HourFormat(context)
+    val canDismissOnScrim = state !is VoiceOverlayState.Processing && state !is VoiceOverlayState.Confirmed
+
+    // Prevent losing save confirmation while transcription/rewrite is committing.
+    BackHandler(enabled = state is VoiceOverlayState.Processing) { }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
-            .imePadding(),
+            .windowInsetsPadding(WindowInsets.displayCutout)
+            .imePadding()
+            .clickable(
+                enabled = canDismissOnScrim,
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClose,
+            ),
         contentAlignment = Alignment.BottomCenter,
     ) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(12.dp)
+                .pointerInput(Unit) { detectTapGestures { } },
             color = colors.surfaceCard,
             shape = RoundedCornerShape(30.dp),
             border = BorderStroke(
@@ -115,6 +143,7 @@ fun VoiceOverlayScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 22.dp, vertical = 22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -136,7 +165,7 @@ fun VoiceOverlayScreen(
                         )
                         OutlinedButton(
                             onClick = onClose,
-                            modifier = Modifier.fillMaxWidth().height(50.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                             shape = RoundedCornerShape(16.dp),
                         ) {
                             Text("Close")
@@ -153,20 +182,30 @@ fun VoiceOverlayScreen(
                             color = colors.onSurface,
                             textAlign = TextAlign.Center,
                         )
+                        Text(
+                            text = if (state.isCloudWavMode) {
+                                "Auto-saves after 5s idle · or tap Stop & Send"
+                            } else {
+                                "Auto-saves after 5s idle · or tap Done"
+                            },
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             OutlinedButton(
                                 onClick = onClose,
-                                modifier = Modifier.weight(1f).height(52.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 52.dp),
                                 shape = RoundedCornerShape(16.dp),
                             ) {
                                 Text("Cancel", fontWeight = FontWeight.SemiBold)
                             }
                             Button(
                                 onClick = onStopAndSave,
-                                modifier = Modifier.weight(1.3f).height(52.dp),
+                                modifier = Modifier.weight(1.3f).heightIn(min = 52.dp),
                                 shape = RoundedCornerShape(16.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = colors.primary,
@@ -214,7 +253,9 @@ fun VoiceOverlayScreen(
                             )
                         }
                         Text(
-                            text = "Alarm set for ${TimeFormatters.formatAlarmBadge(state.triggerAtMillis)}",
+                            text = "Alarm set for ${
+                                TimeFormatters.formatAlarmBadge(state.triggerAtMillis, is24Hour = is24Hour)
+                            }",
                             fontSize = 17.sp,
                             fontWeight = FontWeight.Bold,
                             color = colors.success,
@@ -259,7 +300,7 @@ fun VoiceOverlayScreen(
                                     Icon(
                                         imageVector = Icons.Rounded.PriorityHigh,
                                         contentDescription = "Missing time",
-                                        tint = colors.surfaceCard,
+                                        tint = colors.onError,
                                         modifier = Modifier.size(15.dp),
                                     )
                                 }
@@ -294,25 +335,25 @@ fun VoiceOverlayScreen(
                                 selected = false,
                                 onClick = { onQuickAssignTime(state.reminderId, TimeFormatters.plusMinutes(15)) },
                                 label = { Text("+15 min") },
-                                modifier = Modifier.height(44.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                             )
                             FilterChip(
                                 selected = false,
                                 onClick = { onQuickAssignTime(state.reminderId, TimeFormatters.plusMinutes(60)) },
                                 label = { Text("+1 hour") },
-                                modifier = Modifier.height(44.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                             )
                             FilterChip(
                                 selected = false,
                                 onClick = { onQuickAssignTime(state.reminderId, TimeFormatters.tonightAt(19, 0)) },
                                 label = { Text(TimeFormatters.tonightChipLabel(19)) },
-                                modifier = Modifier.height(44.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                             )
                             FilterChip(
                                 selected = false,
                                 onClick = { onPickCustomTime(state.reminderId) },
                                 label = { Text("Pick time") },
-                                modifier = Modifier.height(44.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
                             )
                         }
                         Row(
@@ -321,14 +362,14 @@ fun VoiceOverlayScreen(
                         ) {
                             OutlinedButton(
                                 onClick = onClose,
-                                modifier = Modifier.weight(1f).height(50.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(16.dp),
                             ) {
                                 Text("Done", fontWeight = FontWeight.SemiBold)
                             }
                             Button(
                                 onClick = onRetry,
-                                modifier = Modifier.weight(1f).height(50.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(16.dp),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = colors.primary,
@@ -356,14 +397,14 @@ fun VoiceOverlayScreen(
                         ) {
                             OutlinedButton(
                                 onClick = onClose,
-                                modifier = Modifier.weight(1f).height(50.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(16.dp),
                             ) {
                                 Text("Close")
                             }
                             Button(
                                 onClick = onRetry,
-                                modifier = Modifier.weight(1f).height(50.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(16.dp),
                             ) {
                                 Text("Try Again", fontWeight = FontWeight.Bold)

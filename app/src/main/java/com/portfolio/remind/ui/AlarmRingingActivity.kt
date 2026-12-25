@@ -2,15 +2,21 @@ package com.portfolio.remind.ui
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
+import android.text.format.DateFormat
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import com.portfolio.remind.RemindApplication
 import com.portfolio.remind.alarm.AlarmRingingService
+import com.portfolio.remind.model.ThemeMode
+import com.portfolio.remind.ui.theme.RemindTheme
 import kotlinx.coroutines.flow.collectLatest
 
 class AlarmRingingActivity : ComponentActivity() {
@@ -18,6 +24,10 @@ class AlarmRingingActivity : ComponentActivity() {
     private var reminderId: Long = -1L
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+        )
         super.onCreate(savedInstanceState)
         setShowWhenLocked(true)
         setTurnScreenOn(true)
@@ -34,7 +44,8 @@ class AlarmRingingActivity : ComponentActivity() {
         }
 
         val clockText = TimeFormatters.formatClock(
-            reminder.triggerAtMillis ?: System.currentTimeMillis(),
+            millis = reminder.triggerAtMillis ?: System.currentTimeMillis(),
+            is24Hour = DateFormat.is24HourFormat(this),
         )
         val ringtoneTitle = reminder.ringtoneTitle ?: settings.defaultRingtoneTitle
 
@@ -51,31 +62,33 @@ class AlarmRingingActivity : ComponentActivity() {
                 }
             }
 
-            AlarmRingingScreen(
-                clockText = clockText,
-                reminderText = reminder.cleanText,
-                ringtoneTitle = ringtoneTitle,
-                silentBypassActive = settings.ringOnSilent,
-                snoozeMinutes = settings.snoozeMinutes,
-                onSnooze = {
-                    val svc = AlarmRingingService.createActionIntent(
-                        this,
-                        AlarmRingingService.ACTION_SNOOZE,
-                        reminderId,
-                    )
-                    startService(svc)
-                    finish()
-                },
-                onDismiss = {
-                    val svc = AlarmRingingService.createActionIntent(
-                        this,
-                        AlarmRingingService.ACTION_DISMISS,
-                        reminderId,
-                    )
-                    startService(svc)
-                    finish()
-                },
-            )
+            RemindTheme(themeMode = ThemeMode.OLED_DARK) {
+                AlarmRingingScreen(
+                    clockText = clockText,
+                    reminderText = reminder.cleanText,
+                    ringtoneTitle = ringtoneTitle,
+                    silentBypassActive = settings.ringOnSilent,
+                    snoozeMinutes = settings.snoozeMinutes,
+                    onSnooze = {
+                        val svc = AlarmRingingService.createActionIntent(
+                            this,
+                            AlarmRingingService.ACTION_SNOOZE,
+                            reminderId,
+                        )
+                        startService(svc)
+                        finish()
+                    },
+                    onDismiss = {
+                        val svc = AlarmRingingService.createActionIntent(
+                            this,
+                            AlarmRingingService.ACTION_DISMISS,
+                            reminderId,
+                        )
+                        startService(svc)
+                        finish()
+                    },
+                )
+            }
         }
     }
 

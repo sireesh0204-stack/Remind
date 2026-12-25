@@ -211,4 +211,35 @@ class LocalTimeParserTest {
         assertEquals(14, zdt.hour)
         assertEquals(40, zdt.minute)
     }
+
+    @Test
+    fun rejectsPeriodFirstQuantities() {
+        for (phrase in listOf("morning 2 tablets", "morning 2 pills", "morning 20 tablets", "evening 10 ml")) {
+            val res = LocalTimeParser.parse(phrase, nowMillis, zone)
+            assertFalse("Expected no time for '$phrase'", res.hasTime)
+            assertNull(res.triggerAtMillis)
+        }
+    }
+
+    @Test
+    fun periodFirstRespectsExplicitMeridiem() {
+        val pm = LocalTimeParser.parse("morning 7 pm", nowMillis, zone)
+        assertTrue(pm.hasTime)
+        assertEquals(19, at(pm.triggerAtMillis!!).hour)
+        assertEquals(0, at(pm.triggerAtMillis!!).minute)
+
+        val pmColon = LocalTimeParser.parse("morning 7:30 pm", nowMillis, zone)
+        assertTrue(pmColon.hasTime)
+        assertEquals(19, at(pmColon.triggerAtMillis!!).hour)
+        assertEquals(30, at(pmColon.triggerAtMillis!!).minute)
+
+        val compact = LocalTimeParser.parse("morning 2pm", nowMillis, zone)
+        assertTrue(compact.hasTime)
+        assertEquals(14, at(compact.triggerAtMillis!!).hour)
+        assertEquals(0, at(compact.triggerAtMillis!!).minute)
+
+        val amDotted = LocalTimeParser.parse("morning 7 p.m.", nowMillis, zone)
+        assertTrue(amDotted.hasTime)
+        assertEquals(19, at(amDotted.triggerAtMillis!!).hour)
+    }
 }

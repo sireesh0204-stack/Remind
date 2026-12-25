@@ -11,25 +11,54 @@ import java.util.Locale
 
 object TimeFormatters {
 
-    private val timeFmt = DateTimeFormatter.ofPattern("hh:mm a", Locale.getDefault())
-    private val dateTimeFmt = DateTimeFormatter.ofPattern("MMM d, hh:mm a", Locale.getDefault())
+    const val MIN_FUTURE_MILLIS = 5_000L
+    private const val OVERDUE_GRACE_MILLIS = 60_000L
 
-    fun formatClock(millis: Long, zoneId: ZoneId = ZoneId.systemDefault()): String {
-        return ZonedDateTime.ofInstant(Instant.ofEpochMilli(millis), zoneId).format(timeFmt)
+    private fun timeFormatter(is24Hour: Boolean): DateTimeFormatter {
+        val pattern = if (is24Hour) "HH:mm" else "hh:mm a"
+        return DateTimeFormatter.ofPattern(pattern, Locale.getDefault())
     }
 
-    fun formatAlarmBadge(millis: Long, zoneId: ZoneId = ZoneId.systemDefault()): String {
+    private fun dateTimeFormatter(is24Hour: Boolean, includeYear: Boolean): DateTimeFormatter {
+        val pattern = when {
+            includeYear && is24Hour -> "MMM d, yyyy, HH:mm"
+            includeYear -> "MMM d, yyyy, hh:mm a"
+            is24Hour -> "MMM d, HH:mm"
+            else -> "MMM d, hh:mm a"
+        }
+        return DateTimeFormatter.ofPattern(pattern, Locale.getDefault())
+    }
+
+    fun formatClock(
+        millis: Long,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        is24Hour: Boolean = false,
+    ): String {
+        return ZonedDateTime.ofInstant(Instant.ofEpochMilli(millis), zoneId)
+            .format(timeFormatter(is24Hour))
+    }
+
+    fun formatAlarmBadge(
+        millis: Long,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        is24Hour: Boolean = false,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): String {
         val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(millis), zoneId)
-        val today = LocalDate.now(zoneId)
+        val today = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate()
+        val timeFmt = timeFormatter(is24Hour)
         return when (zdt.toLocalDate()) {
             today -> "Today, ${zdt.format(timeFmt)}"
             today.plusDays(1) -> "Tomorrow, ${zdt.format(timeFmt)}"
-            else -> zdt.format(dateTimeFmt)
+            else -> zdt.format(dateTimeFormatter(is24Hour, includeYear = zdt.year != today.year))
         }
     }
 
     fun formatCountdown(targetMillis: Long, nowMillis: Long): String {
-        val diffSec = ((targetMillis - nowMillis) / 1000L).coerceAtLeast(0L)
+        val deltaMillis = targetMillis - nowMillis
+        if (deltaMillis < -OVERDUE_GRACE_MILLIS) return "Overdue"
+        if (deltaMillis <= 0L) return "Ringing now"
+        val diffSec = deltaMillis / 1000L
         if (diffSec == 0L) return "Ringing now"
         val hours = diffSec / 3600L
         val mins = (diffSec % 3600L) / 60L
@@ -50,15 +79,26 @@ object TimeFormatters {
         return nowMillis + minutes * 60_000L
     }
 
-    fun tonightAt(hour24: Int, minute: Int = 0, zoneId: ZoneId = ZoneId.systemDefault()): Long {
-        val now = ZonedDateTime.now(zoneId)
+    fun tonightAt(
+        hour24: Int,
+        minute: Int = 0,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Long {
+        val now = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), zoneId)
+        val cutoff = now.plusNanos(MIN_FUTURE_MILLIS * 1_000_000L)
         var target = ZonedDateTime.of(now.toLocalDate(), LocalTime.of(hour24, minute), zoneId)
-        if (!target.isAfter(now)) target = target.plusDays(1)
+        if (!target.isAfter(cutoff)) target = target.plusDays(1)
         return target.toInstant().toEpochMilli()
     }
 
-    fun tomorrowAt(hour24: Int, minute: Int = 0, zoneId: ZoneId = ZoneId.systemDefault()): Long {
-        val tomorrow = LocalDate.now(zoneId).plusDays(1)
+    fun tomorrowAt(
+        hour24: Int,
+        minute: Int = 0,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Long {
+        val tomorrow = Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate().plusDays(1)
         return ZonedDateTime.of(tomorrow, LocalTime.of(hour24, minute), zoneId).toInstant().toEpochMilli()
     }
 
@@ -88,7 +128,9 @@ object TimeFormatters {
             hour24 == 12 -> "12 PM"
             else -> "${hour24 - 12} PM"
         }
-        val dayWord = if (now.hour < hour24) "Tonight" else "Tomorrow"
+        val cutoff = now.plusNanos(MIN_FUTURE_MILLIS * 1_000_000L)
+        val todayTarget = ZonedDateTime.of(now.toLocalDate(), LocalTime.of(hour24, 0), now.zone)
+        val dayWord = if (todayTarget.isAfter(cutoff)) "Tonight" else "Tomorrow"
         return "$dayWord $hour12"
     }
 }

@@ -88,6 +88,7 @@ class SettingsRepositoryTest {
     private class FakeSecretBackend : SecretBackend {
         val keys = linkedMapOf<String, String>()
         var failNextSave = false
+        var failNextRemove = false
         val decryptFailed = mutableSetOf<String>()
 
         override fun saveProviderKey(providerId: String, value: String): Boolean {
@@ -107,6 +108,7 @@ class SettingsRepositoryTest {
             if (providerId in decryptFailed) "" else keys[providerId].orEmpty()
 
         override fun removeProviderKey(providerId: String): Boolean {
+            if (failNextRemove) return false
             keys.remove(providerId)
             decryptFailed.remove(providerId)
             return true
@@ -232,5 +234,31 @@ class SettingsRepositoryTest {
 
         repo.clearSecretSaveError()
         assertNull(repo.secretSaveError.value)
+    }
+
+    @Test
+    fun removeProviderKeyReportsSuccessAndFailureViaCallback() {
+        val exec = QueuedExecutor()
+        val secrets = FakeSecretBackend()
+        val repo = SettingsRepository(InMemorySharedPreferences(), secrets, exec)
+        exec.runAll()
+
+        repo.saveProviderKey(ApiProviderProfile.DEFAULT_OPENAI_ID, "sk-test")
+        exec.runAll()
+        assertTrue(repo.providerHasKey.value[ApiProviderProfile.DEFAULT_OPENAI_ID] == true)
+
+        secrets.failNextRemove = true
+        var failCallbackResult: Boolean? = null
+        repo.removeProviderKey(ApiProviderProfile.DEFAULT_OPENAI_ID) { failCallbackResult = it }
+        exec.runAll()
+        assertEquals(false, failCallbackResult)
+        assertTrue(repo.providerHasKey.value[ApiProviderProfile.DEFAULT_OPENAI_ID] == true)
+
+        secrets.failNextRemove = false
+        var okCallbackResult: Boolean? = null
+        repo.removeProviderKey(ApiProviderProfile.DEFAULT_OPENAI_ID) { okCallbackResult = it }
+        exec.runAll()
+        assertEquals(true, okCallbackResult)
+        assertEquals(false, repo.providerHasKey.value[ApiProviderProfile.DEFAULT_OPENAI_ID])
     }
 }

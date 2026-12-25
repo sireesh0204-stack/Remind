@@ -26,6 +26,7 @@ class GeminiLiveTranscribeEngine(
     private val apiKey: String,
     private val modelId: String,
     private val postFinishIdleMs: Long = DEFAULT_POST_FINISH_IDLE_MS,
+    private val initialTailWaitMs: Long = DEFAULT_INITIAL_TAIL_WAIT_MS,
 ) {
     private val lock = Any()
     private val reducer = TranscriptReducer(
@@ -105,7 +106,7 @@ class GeminiLiveTranscribeEngine(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (!closed.get()) {
+                if (!closed.get() && !finishing.get()) {
                     val code = response?.code
                     val hint = if (code != null) {
                         "Live WS failed (HTTP $code)."
@@ -157,8 +158,10 @@ class GeminiLiveTranscribeEngine(
 
     suspend fun finishAndAwaitFinal(timeoutMs: Long = 5_000L): String {
         val isPrimary = finishing.compareAndSet(false, true)
+        var hadTranscriptAtFinish = false
         if (isPrimary) {
             synchronized(lock) {
+                hadTranscriptAtFinish = reducer.bestFinalText().isNotBlank()
                 val ws = webSocket
                 if (ws != null && setupCompleted) {
                     ws.send(GeminiLiveProtocol.buildAudioStreamEndJson())
@@ -172,7 +175,7 @@ class GeminiLiveTranscribeEngine(
         val result = try {
             val awaited = withTimeoutOrNull(timeoutMs) {
                 if (isPrimary) {
-                    awaitFinishOrIdle()
+                    awaitFinishOrIdle(hadTranscriptAtFinish)
                 } else {
                     finishDeferred.await()
                 }
@@ -198,9 +201,19 @@ class GeminiLiveTranscribeEngine(
         return result.trim()
     }
 
-    private suspend fun awaitFinishOrIdle(): String = coroutineScope {
+    private suspend fun awaitFinishOrIdle(hadTranscriptAtFinish: Boolean): String = coroutineScope {
         val idleWatcher = launch {
-            postFinishTranscriptPulse.receive()
+            if (hadTranscriptAtFinish) {
+                val firstLate = withTimeoutOrNull(initialTailWaitMs) {
+                    postFinishTranscriptPulse.receive()
+                }
+                if (firstLate == null) {
+                    completeIfPending()
+                    return@launch
+                }
+            } else {
+                postFinishTranscriptPulse.receive()
+            }
             while (true) {
                 val next = withTimeoutOrNull(postFinishIdleMs) {
                     postFinishTranscriptPulse.receive()
@@ -311,7 +324,8 @@ class GeminiLiveTranscribeEngine(
     companion object {
         // 1.5 seconds of 16 kHz mono 16-bit PCM
         private const val MAX_PRECONNECT_BYTES = 48_000
-        const val DEFAULT_POST_FINISH_IDLE_MS = 700L
+        const val DEFAULT_POST_FINISH_IDLE_MS = 350L
+        const val DEFAULT_INITIAL_TAIL_WAIT_MS = 350L
 
         suspend fun testLiveHandshake(
             client: WebSocket.Factory,

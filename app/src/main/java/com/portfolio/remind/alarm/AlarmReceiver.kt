@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import com.portfolio.remind.RemindApplication
+import com.portfolio.remind.model.ReminderStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 class AlarmReceiver : BroadcastReceiver() {
 
@@ -13,23 +16,58 @@ class AlarmReceiver : BroadcastReceiver() {
         val reminderId = intent.getLongExtra(EXTRA_REMINDER_ID, -1L)
         if (reminderId <= 0) return
 
-        val serviceAction = when (intent.action) {
-            ACTION_SNOOZE -> AlarmRingingService.ACTION_SNOOZE
-            ACTION_DISMISS -> AlarmRingingService.ACTION_DISMISS
-            else -> AlarmRingingService.ACTION_START
-        }
-
-        val serviceIntent = AlarmRingingService.createActionIntent(context, serviceAction, reminderId)
-        if (serviceAction == AlarmRingingService.ACTION_START) {
-            AlarmWakeLock.acquire(context)
-            try {
-                ContextCompat.startForegroundService(context, serviceIntent)
-            } catch (_: Throwable) {
-                AlarmWakeLock.release()
-                postFallbackNotification(context, reminderId)
+        when (intent.action) {
+            ACTION_SNOOZE, ACTION_DISMISS -> {
+                val app = context.applicationContext as? RemindApplication ?: return
+                val pendingResult = goAsync()
+                app.appScope.launch(Dispatchers.IO) {
+                    try {
+                        runCatching {
+                            if (intent.action == ACTION_SNOOZE) {
+                                val settings = app.settingsRepository.current
+                                val nextTrigger = System.currentTimeMillis() + settings.snoozeMinutes * 60_000L
+                                val updated = app.reminderRepository.setAlarmTime(
+                                    id = reminderId,
+                                    triggerAtMillis = nextTrigger,
+                                    status = ReminderStatus.SNOOZED,
+                                )
+                                if (updated != null) {
+                                    app.alarmScheduler.schedule(updated)
+                                }
+                            } else {
+                                app.alarmScheduler.cancel(reminderId)
+                                app.reminderRepository.markCompleted(reminderId)
+                            }
+                            val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                            nm.cancel(AlarmRingingService.NOTIFICATION_ID)
+                            if (AlarmRingingService.activeAlarmId.value != null) {
+                                val stopIntent = AlarmRingingService.createActionIntent(
+                                    app,
+                                    AlarmRingingService.ACTION_STOP,
+                                    reminderId,
+                                )
+                                runCatching { app.startService(stopIntent) }
+                            }
+                        }
+                    } finally {
+                        pendingResult.finish()
+                    }
+                }
             }
-        } else {
-            runCatching { context.startService(serviceIntent) }
+            else -> {
+                val serviceIntent = AlarmRingingService.createActionIntent(
+                    context,
+                    AlarmRingingService.ACTION_START,
+                    reminderId,
+                )
+                AlarmWakeLock.acquire(context)
+                try {
+                    ContextCompat.startForegroundService(context, serviceIntent)
+                } catch (_: Throwable) {
+                    AlarmWakeLock.release()
+                    postFallbackNotification(context, reminderId)
+                }
+            }
         }
     }
 

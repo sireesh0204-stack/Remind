@@ -60,6 +60,9 @@ class ReminderRepository(context: Context) :
             put(C_UPDATED_AT, now)
         }
         val id = writableDatabase.insert(TABLE, null, values)
+        if (id == -1L) {
+            throw IllegalStateException("Failed to insert reminder into SQLite")
+        }
         val saved = item.copy(id = id, updatedAtMillis = now)
         reload()
         return saved
@@ -78,7 +81,10 @@ class ReminderRepository(context: Context) :
             put(C_CAPTURE_SOURCE, item.captureSource.name)
             put(C_UPDATED_AT, now)
         }
-        writableDatabase.update(TABLE, values, "$C_ID = ?", arrayOf(item.id.toString()))
+        val rows = writableDatabase.update(TABLE, values, "$C_ID = ?", arrayOf(item.id.toString()))
+        if (rows <= 0) {
+            throw IllegalStateException("Failed to update reminder id=${item.id} (0 rows affected)")
+        }
         val updated = item.copy(updatedAtMillis = now)
         reload()
         return updated

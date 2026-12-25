@@ -1,5 +1,6 @@
 package com.portfolio.remind.service
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -45,7 +46,7 @@ private class RemindAssistSession(
         try {
             startAssistantActivity(launch)
         } catch (_: Throwable) {
-            serviceContext.startActivity(launch)
+            runCatching { serviceContext.startActivity(launch) }
         }
         hide()
     }
@@ -64,8 +65,13 @@ class RemindTileService : TileService() {
             )
             startActivityAndCollapse(pi)
         } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
+            startActivityAndCollapseLegacy(intent)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("StartActivityAndCollapseDeprecated")
+    private fun startActivityAndCollapseLegacy(intent: Intent) {
+        startActivityAndCollapse(intent)
     }
 }

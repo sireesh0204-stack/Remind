@@ -1,5 +1,6 @@
 package com.portfolio.remind.voice
 
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -297,5 +298,90 @@ class GeminiLiveTranscribeEngineTest {
         assertTrue(timeoutRes.isFailure)
         assertTrue(timeoutRes.exceptionOrNull()?.message.orEmpty().contains("timed out"))
         assertTrue(timeoutFactory.lastSocket!!.cancelCalls > 0)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun finishCompletesFastWhenTranscriptAlreadyPresentBeforeDone() = runTest {
+        val factory = FakeWebSocketFactory()
+        val engine = GeminiLiveTranscribeEngine(
+            client = factory,
+            baseUrl = "https://generativelanguage.googleapis.com",
+            apiKey = "AIzaValidAsciiKey",
+            modelId = "gemini-transcribe-live-1",
+            postFinishIdleMs = 80L,
+            initialTailWaitMs = 80L,
+        )
+        engine.start(onLiveText = {}, onError = {})
+        val ws = factory.lastSocket!!
+        val listener = factory.lastListener!!
+        listener.onOpen(ws, factory.fakeOpenResponse())
+        listener.onMessage(ws, """{"setupComplete":{}}""")
+        listener.onMessage(ws, """{"serverContent":{"inputTranscription":{"text":"Pay electricity bill"}}}""")
+
+        val startedAt = testScheduler.currentTime
+        val finalText = engine.finishAndAwaitFinal(timeoutMs = 5_000L)
+        val elapsed = testScheduler.currentTime - startedAt
+
+        assertEquals("Pay electricity bill", finalText)
+        assertTrue("Expected fast finish (< 500ms), was ${elapsed}ms", elapsed < 500L)
+        assertTrue(ws.closeCalls > 0)
+        assertEquals(0, ws.cancelCalls)
+    }
+
+    @Test
+    fun finishStillCapturesLateTrailingWordsAfterExistingTranscript() = runTest {
+        val factory = FakeWebSocketFactory()
+        val engine = GeminiLiveTranscribeEngine(
+            client = factory,
+            baseUrl = "https://generativelanguage.googleapis.com",
+            apiKey = "AIzaValidAsciiKey",
+            modelId = "gemini-transcribe-live-1",
+            postFinishIdleMs = 80L,
+            initialTailWaitMs = 80L,
+        )
+        engine.start(onLiveText = {}, onError = {})
+        val ws = factory.lastSocket!!
+        val listener = factory.lastListener!!
+        listener.onOpen(ws, factory.fakeOpenResponse())
+        listener.onMessage(ws, """{"setupComplete":{}}""")
+        listener.onMessage(ws, """{"serverContent":{"inputTranscription":{"text":"Buy milk"}}}""")
+
+        launch {
+            delay(40L)
+            listener.onMessage(ws, """{"serverContent":{"inputTranscription":{"text":"Buy milk at 7 pm"}}}""")
+        }
+
+        val finalText = engine.finishAndAwaitFinal(timeoutMs = 5_000L)
+        assertEquals("Buy milk at 7 pm", finalText)
+        assertTrue(ws.closeCalls > 0)
+        assertEquals(0, ws.cancelCalls)
+    }
+
+    @Test
+    fun onFailureAfterFinishDoesNotInvokeOnError() = runTest {
+        val factory = FakeWebSocketFactory()
+        var errorCalled = false
+        val engine = GeminiLiveTranscribeEngine(
+            client = factory,
+            baseUrl = "https://generativelanguage.googleapis.com",
+            apiKey = "AIzaValidAsciiKey",
+            modelId = "gemini-transcribe-live-1",
+        )
+        engine.start(onLiveText = {}, onError = { errorCalled = true })
+        val ws = factory.lastSocket!!
+        val listener = factory.lastListener!!
+        listener.onOpen(ws, factory.fakeOpenResponse())
+        listener.onMessage(ws, """{"setupComplete":{}}""")
+        listener.onMessage(ws, """{"serverContent":{"inputTranscription":{"text":"Water plants"}}}""")
+
+        launch {
+            delay(10L)
+            listener.onFailure(ws, IOException("closed during finish"), null)
+        }
+
+        val finalText = engine.finishAndAwaitFinal(timeoutMs = 1_000L)
+        assertEquals("Water plants", finalText)
+        assertFalse(errorCalled)
     }
 }

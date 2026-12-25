@@ -1,21 +1,26 @@
 package com.portfolio.remind.ui
 
+import android.content.res.Configuration
+import android.text.format.DateFormat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,7 +28,10 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -55,6 +63,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -79,9 +89,13 @@ fun HomeScreen(
     onEditReminder: (ReminderItem) -> Unit,
     onToggleCompleted: (ReminderItem) -> Unit,
     onDeleteReminder: (ReminderItem) -> Unit,
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val colors = remindColors()
     val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val is24Hour = DateFormat.is24HourFormat(context)
+    val configuration = LocalConfiguration.current
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     LaunchedEffect(Unit) {
@@ -102,319 +116,408 @@ fun HomeScreen(
     }
     val nextAlarm = upcomingItems.firstOrNull { it.triggerAtMillis != null }
 
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.background)
             .windowInsetsPadding(WindowInsets.statusBars)
-            .windowInsetsPadding(WindowInsets.navigationBars),
+            .windowInsetsPadding(WindowInsets.navigationBars)
+            .windowInsetsPadding(WindowInsets.displayCutout),
     ) {
-        // Top Zone: read-only status & next alarm readout (no interactive buttons)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "REMIND",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 2.2.sp,
-                    color = colors.onSurfaceVariant,
-                )
-                if (missingItems.isNotEmpty()) {
+        val isCompactHeight = maxHeight < 520.dp || configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top Zone: read-only status & next alarm readout (compact single row in landscape)
+            if (isCompactHeight) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "REMIND",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 2.0.sp,
+                        color = colors.onSurfaceVariant,
+                    )
                     Surface(
-                        color = colors.errorContainer,
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(1.dp, colors.error.copy(alpha = 0.6f)),
+                        modifier = Modifier.weight(1f),
+                        color = colors.surfaceLow,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.6f)),
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.error),
-                                contentAlignment = Alignment.Center,
-                            ) {
+                            if (nextAlarm?.triggerAtMillis != null) {
                                 Text(
-                                    text = "!",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Black,
-                                    color = colors.surfaceCard,
+                                    text = TimeFormatters.formatClock(nextAlarm.triggerAtMillis, is24Hour = is24Hour),
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.onSurface,
+                                    maxLines = 1,
+                                    style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
+                                )
+                                Text(
+                                    text = TimeFormatters.formatCountdown(nextAlarm.triggerAtMillis, nowMillis),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.success,
+                                    maxLines = 1,
+                                    style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
+                                )
+                                Text(
+                                    text = nextAlarm.cleanText,
+                                    fontSize = 12.sp,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                Text(
+                                    text = "No upcoming alarm",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                        }
+                    }
+                    if (missingItems.isNotEmpty()) {
+                        MissingTimeBadge(count = missingItems.size)
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "REMIND",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 2.2.sp,
+                            color = colors.onSurfaceVariant,
+                        )
+                        if (missingItems.isNotEmpty()) {
+                            MissingTimeBadge(count = missingItems.size)
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = colors.surfaceLow,
+                        shape = RoundedCornerShape(22.dp),
+                        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.6f)),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
                             Text(
-                                text = "${missingItems.size} missing time",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.error,
-                                style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
+                                text = if (nextAlarm != null) "NEXT ALARM" else "ALL CLEAR",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.4.sp,
+                                color = if (nextAlarm != null) colors.primary else colors.onSurfaceVariant,
                             )
+                            if (nextAlarm?.triggerAtMillis != null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.Bottom,
+                                ) {
+                                    Text(
+                                        text = TimeFormatters.formatClock(
+                                            nextAlarm.triggerAtMillis,
+                                            is24Hour = is24Hour,
+                                        ),
+                                        fontSize = 30.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = colors.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                        style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = TimeFormatters.formatCountdown(nextAlarm.triggerAtMillis, nowMillis),
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.success,
+                                        maxLines = 1,
+                                        style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
+                                    )
+                                }
+                                Text(
+                                    text = nextAlarm.cleanText,
+                                    fontSize = 14.sp,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            } else {
+                                Text(
+                                    text = "No upcoming alarm",
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurface,
+                                )
+                                Text(
+                                    text = "Hold your power button or tap Speak Reminder below.",
+                                    fontSize = 13.sp,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
                 }
             }
 
+            // Middle Zone: scrollable reminders list
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = if (isCompactHeight) 16.dp else 20.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                val showMissing = filter == ReminderFilter.ALL || filter == ReminderFilter.MISSING_TIME
+                val showUpcoming = filter == ReminderFilter.ALL || filter == ReminderFilter.UPCOMING
+                val showCompleted = filter == ReminderFilter.ALL
+
+                if (showMissing && missingItems.isNotEmpty()) {
+                    item(key = "hdr_missing") {
+                        SectionLabel("NEEDS TIME", colors.error)
+                    }
+                    items(missingItems, key = { "m_${it.id}" }) { item ->
+                        MissingTimeCard(
+                            item = item,
+                            onClick = { onEditReminder(item) },
+                            onDelete = { onDeleteReminder(item) },
+                        )
+                    }
+                }
+
+                if (showUpcoming && upcomingItems.isNotEmpty()) {
+                    item(key = "hdr_upcoming") {
+                        SectionLabel("UPCOMING", colors.primary)
+                    }
+                    items(upcomingItems, key = { "u_${it.id}" }) { item ->
+                        ScheduledReminderCard(
+                            item = item,
+                            is24Hour = is24Hour,
+                            onClick = { onEditReminder(item) },
+                            onToggleComplete = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onToggleCompleted(item)
+                            },
+                        )
+                    }
+                }
+
+                if (showCompleted && completedItems.isNotEmpty()) {
+                    item(key = "hdr_completed") {
+                        SectionLabel("COMPLETED", colors.onSurfaceVariant)
+                    }
+                    items(completedItems, key = { "c_${it.id}" }) { item ->
+                        CompletedReminderCard(
+                            item = item,
+                            onToggleComplete = { onToggleCompleted(item) },
+                            onDelete = { onDeleteReminder(item) },
+                        )
+                    }
+                }
+
+                val isEmptyView = (!showMissing || missingItems.isEmpty()) &&
+                    (!showUpcoming || upcomingItems.isEmpty()) &&
+                    (!showCompleted || completedItems.isEmpty())
+                if (isEmptyView) {
+                    item(key = "empty_state") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = if (isCompactHeight) 20.dp else 48.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = when (filter) {
+                                        ReminderFilter.MISSING_TIME -> "No missing-time notes"
+                                        ReminderFilter.UPCOMING -> "No scheduled reminders"
+                                        ReminderFilter.ALL -> "No reminders yet"
+                                    },
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurface,
+                                )
+                                Text(
+                                    text = "Tap Speak Reminder or type a quick note.",
+                                    fontSize = 13.sp,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom Thumb Zone: filters + primary controls (>= 48dp touch targets)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 color = colors.surfaceLow,
-                shape = RoundedCornerShape(22.dp),
-                border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.6f)),
+                shape = RoundedCornerShape(topStart = if (isCompactHeight) 20.dp else 28.dp, topEnd = if (isCompactHeight) 20.dp else 28.dp),
+                border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.5f)),
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = if (nextAlarm != null) "NEXT ALARM" else "ALL CLEAR",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.4.sp,
-                        color = if (nextAlarm != null) colors.primary else colors.onSurfaceVariant,
-                    )
-                    if (nextAlarm?.triggerAtMillis != null) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.Bottom,
-                        ) {
-                            Text(
-                                text = TimeFormatters.formatClock(nextAlarm.triggerAtMillis),
-                                fontSize = 30.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = colors.onSurface,
-                                style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
-                            )
-                            Text(
-                                text = TimeFormatters.formatCountdown(nextAlarm.triggerAtMillis, nowMillis),
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.success,
-                                style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
-                            )
-                        }
-                        Text(
-                            text = nextAlarm.cleanText,
-                            fontSize = 14.sp,
-                            color = colors.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    } else {
-                        Text(
-                            text = "No upcoming alarm",
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.onSurface,
-                        )
-                        Text(
-                            text = "Hold your power button or tap Speak Reminder below.",
-                            fontSize = 13.sp,
-                            color = colors.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-        }
-
-        // Middle Zone: scrollable reminders list
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            val showMissing = filter == ReminderFilter.ALL || filter == ReminderFilter.MISSING_TIME
-            val showUpcoming = filter == ReminderFilter.ALL || filter == ReminderFilter.UPCOMING
-            val showCompleted = filter == ReminderFilter.ALL
-
-            if (showMissing && missingItems.isNotEmpty()) {
-                item(key = "hdr_missing") {
-                    SectionLabel("NEEDS TIME", colors.error)
-                }
-                items(missingItems, key = { "m_${it.id}" }) { item ->
-                    MissingTimeCard(
-                        item = item,
-                        onClick = { onEditReminder(item) },
-                        onDelete = { onDeleteReminder(item) },
-                    )
-                }
-            }
-
-            if (showUpcoming && upcomingItems.isNotEmpty()) {
-                item(key = "hdr_upcoming") {
-                    SectionLabel("UPCOMING", colors.primary)
-                }
-                items(upcomingItems, key = { "u_${it.id}" }) { item ->
-                    ScheduledReminderCard(
-                        item = item,
-                        onClick = { onEditReminder(item) },
-                        onToggleComplete = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onToggleCompleted(item)
-                        },
-                    )
-                }
-            }
-
-            if (showCompleted && completedItems.isNotEmpty()) {
-                item(key = "hdr_completed") {
-                    SectionLabel("COMPLETED", colors.onSurfaceVariant)
-                }
-                items(completedItems, key = { "c_${it.id}" }) { item ->
-                    CompletedReminderCard(
-                        item = item,
-                        onToggleComplete = { onToggleCompleted(item) },
-                        onDelete = { onDeleteReminder(item) },
-                    )
-                }
-            }
-
-            val isEmptyView = (!showMissing || missingItems.isEmpty()) &&
-                (!showUpcoming || upcomingItems.isEmpty()) &&
-                (!showCompleted || completedItems.isEmpty())
-            if (isEmptyView) {
-                item(key = "empty_state") {
-                    Box(
+                if (isCompactHeight) {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 48.dp),
-                        contentAlignment = Alignment.Center,
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        FilterChipsRow(filter = filter, onFilterChange = onFilterChange)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = when (filter) {
-                                    ReminderFilter.MISSING_TIME -> "No missing-time notes"
-                                    ReminderFilter.UPCOMING -> "No scheduled reminders"
-                                    ReminderFilter.ALL -> "No reminders yet"
+                            SpeakHeroButton(
+                                compact = true,
+                                modifier = Modifier.weight(1.4f),
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onSpeakClick()
                                 },
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.onSurface,
                             )
-                            Text(
-                                text = "Tap Speak Reminder or type a quick note.",
-                                fontSize = 13.sp,
-                                color = colors.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Bottom Thumb Zone: filters + primary controls (>= 48dp touch targets)
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            color = colors.surfaceLow,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-            border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.5f)),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    ReminderFilter.entries.forEach { tab ->
-                        FilterChip(
-                            selected = filter == tab,
-                            onClick = { onFilterChange(tab) },
-                            label = {
+                            OutlinedButton(
+                                onClick = onAddManualClick,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, colors.outlineVariant),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = colors.onSurface,
+                                )
+                                Spacer(Modifier.width(4.dp))
                                 Text(
-                                    text = tab.label,
-                                    fontSize = 12.sp,
+                                    text = "Type Note",
+                                    color = colors.onSurface,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                            OutlinedButton(
+                                onClick = onSettingsClick,
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, colors.outlineVariant),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = "Settings",
+                                    modifier = Modifier.size(20.dp),
+                                    tint = colors.onSurface,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        FilterChipsRow(filter = filter, onFilterChange = onFilterChange)
+
+                        SpeakHeroButton(
+                            compact = false,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onSpeakClick()
                             },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = if (tab == ReminderFilter.MISSING_TIME) {
-                                    colors.errorContainer
-                                } else {
-                                    colors.primaryContainer
-                                },
-                                selectedLabelColor = if (tab == ReminderFilter.MISSING_TIME) {
-                                    colors.error
-                                } else {
-                                    colors.primary
-                                },
-                            ),
-                            modifier = Modifier.height(40.dp),
                         )
-                    }
-                }
 
-                SpeakHeroButton(
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onSpeakClick()
-                    },
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = onAddManualClick,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, colors.outlineVariant),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = colors.onSurface,
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "Type Note",
-                            color = colors.onSurface,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onSettingsClick,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp),
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, colors.outlineVariant),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Settings,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = colors.onSurface,
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "Settings",
-                            color = colors.onSurface,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onAddManualClick,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 50.dp),
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, colors.outlineVariant),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = colors.onSurface,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Type Note",
+                                    color = colors.onSurface,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onSettingsClick,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 50.dp),
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, colors.outlineVariant),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = colors.onSurface,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Settings",
+                                    color = colors.onSurface,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -423,7 +526,92 @@ fun HomeScreen(
 }
 
 @Composable
-private fun SpeakHeroButton(onClick: () -> Unit) {
+private fun MissingTimeBadge(count: Int) {
+    val colors = remindColors()
+    Surface(
+        color = colors.errorContainer,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, colors.error.copy(alpha = 0.6f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(colors.error),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "!",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Black,
+                    color = colors.onError,
+                )
+            }
+            Text(
+                text = "$count missing time",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.error,
+                maxLines = 1,
+                style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun FilterChipsRow(
+    filter: ReminderFilter,
+    onFilterChange: (ReminderFilter) -> Unit,
+) {
+    val colors = remindColors()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ReminderFilter.entries.forEach { tab ->
+            FilterChip(
+                selected = filter == tab,
+                onClick = { onFilterChange(tab) },
+                label = {
+                    Text(
+                        text = tab.label,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = if (tab == ReminderFilter.MISSING_TIME) {
+                        colors.errorContainer
+                    } else {
+                        colors.primaryContainer
+                    },
+                    selectedLabelColor = if (tab == ReminderFilter.MISSING_TIME) {
+                        colors.error
+                    } else {
+                        colors.primary
+                    },
+                ),
+                modifier = Modifier.heightIn(min = 48.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SpeakHeroButton(
+    compact: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val colors = remindColors()
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -436,14 +624,13 @@ private fun SpeakHeroButton(onClick: () -> Unit) {
     Button(
         onClick = onClick,
         interactionSource = interaction,
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(58.dp)
+        modifier = modifier
+            .heightIn(min = if (compact) 48.dp else 58.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             },
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(if (compact) 16.dp else 20.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = colors.primary,
             contentColor = colors.onPrimary,
@@ -452,13 +639,15 @@ private fun SpeakHeroButton(onClick: () -> Unit) {
         Icon(
             imageVector = Icons.Rounded.Mic,
             contentDescription = null,
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(if (compact) 18.dp else 22.dp),
         )
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(if (compact) 6.dp else 10.dp))
         Text(
             text = "Speak Reminder",
-            fontSize = 16.sp,
+            fontSize = if (compact) 14.sp else 16.sp,
             fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -508,7 +697,7 @@ private fun MissingTimeCard(
                 Icon(
                     imageVector = Icons.Rounded.PriorityHigh,
                     contentDescription = "Missing time",
-                    tint = colors.surfaceCard,
+                    tint = colors.onError,
                     modifier = Modifier.size(20.dp),
                 )
             }
@@ -546,6 +735,7 @@ private fun MissingTimeCard(
 @Composable
 private fun ScheduledReminderCard(
     item: ReminderItem,
+    is24Hour: Boolean,
     onClick: () -> Unit,
     onToggleComplete: () -> Unit,
 ) {
@@ -607,7 +797,10 @@ private fun ScheduledReminderCard(
                                     modifier = Modifier.size(13.dp),
                                 )
                                 Text(
-                                    text = TimeFormatters.formatAlarmBadge(item.triggerAtMillis),
+                                    text = TimeFormatters.formatAlarmBadge(
+                                        item.triggerAtMillis,
+                                        is24Hour = is24Hour,
+                                    ),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = colors.primary,

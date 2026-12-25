@@ -124,14 +124,23 @@ class TranscriptReducer(private val replaceOnFinal: Boolean = true) {
     }
 
     fun liveDisplayText(): String {
+        val f = finalText.trim()
+        val i = interimText.trim()
         return when {
-            finalText.isBlank() -> interimText.trim()
-            interimText.isBlank() -> finalText.trim()
-            else -> "${finalText.trim()} ${interimText.trim()}"
+            f.isEmpty() -> i
+            i.isEmpty() -> f
+            replaceOnFinal && i.startsWith(f, ignoreCase = true) -> i
+            else -> "$f $i"
         }
     }
 
     fun bestFinalText(): String {
-        return finalText.ifBlank { interimText }.trim()
+        return if (replaceOnFinal) {
+            finalText.ifBlank { interimText }.trim()
+        } else {
+            listOf(finalText.trim(), interimText.trim())
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+        }
     }
 }

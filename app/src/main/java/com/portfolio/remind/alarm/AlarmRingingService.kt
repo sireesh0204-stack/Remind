@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
@@ -32,6 +33,7 @@ import com.portfolio.remind.voice.LocalVoiceSpeaker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
@@ -41,11 +43,17 @@ import kotlin.math.roundToInt
  */
 class AlarmRingingService : Service() {
 
+    private val playerLock = Any()
+    private var playbackGeneration = 0
     private var mediaPlayer: MediaPlayer? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { }
     private var vibrator: Vibrator? = null
     private var voiceSpeaker: LocalVoiceSpeaker? = null
+    private var ttsRingtoneRunnable: Runnable? = null
     private var activeReminderId: Long = -1L
     private var activeReminderTitle: String = "Reminder Alarm"
+    private var postedFallbackNotification = false
     private val autoSilenceHandler = Handler(Looper.getMainLooper())
     private val autoSnoozeRunnable = Runnable {
         if (activeReminderId > 0L) {
@@ -63,6 +71,12 @@ class AlarmRingingService : Service() {
         val action = intent?.action ?: ACTION_START
         val reminderId = intent?.getLongExtra(EXTRA_REMINDER_ID, -1L) ?: -1L
         when (action) {
+            ACTION_STOP -> {
+                if (reminderId <= 0L || activeReminderId == reminderId) {
+                    shutdownAlarm()
+                }
+                return START_NOT_STICKY
+            }
             ACTION_DISMISS -> {
                 handleDismiss(if (reminderId > 0) reminderId else activeReminderId)
                 return START_NOT_STICKY
@@ -84,19 +98,27 @@ class AlarmRingingService : Service() {
                             title = activeReminderTitle,
                             snoozeMinutes = snoozeMins,
                         )
-                        startForegroundCompat(activeNotif)
+                        startForegroundCompat(
+                            notification = activeNotif,
+                            fallbackReminderId = activeReminderId,
+                            fallbackTitle = activeReminderTitle,
+                            snoozeMinutes = snoozeMins,
+                        )
                         AlarmWakeLock.release()
-                        return START_REDELIVER_INTENT
+                        return START_NOT_STICKY
                     }
+                    restoreAlarmVolumeIfStale(this)
                     val placeholder = buildAlarmNotification(
                         context = this,
                         reminderId = 1L,
                         title = "Reminder Alarm",
                         snoozeMinutes = snoozeMins,
                     )
-                    startForegroundCompat(placeholder)
+                    val started = startForegroundCompat(placeholder)
                     AlarmWakeLock.release()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    if (started) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -109,21 +131,56 @@ class AlarmRingingService : Service() {
                         title = "Reminder Alarm",
                         snoozeMinutes = snoozeMins,
                     )
-                    startForegroundCompat(placeholder)
+                    val started = startForegroundCompat(
+                        notification = placeholder,
+                        fallbackReminderId = reminderId,
+                        fallbackTitle = app.reminderRepository.getById(reminderId)?.cleanText ?: "Reminder Alarm",
+                        snoozeMinutes = snoozeMins,
+                    )
+                    if (!started) {
+                        postedFallbackNotification = true
+                        AlarmWakeLock.release()
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
                 }
                 startRinging(reminderId)
-                return START_REDELIVER_INTENT
+                return START_NOT_STICKY
             }
         }
     }
 
-    private fun startForegroundCompat(notification: Notification) {
+    private fun startForegroundCompat(
+        notification: Notification,
+        fallbackReminderId: Long? = null,
+        fallbackTitle: String? = null,
+        snoozeMinutes: Int? = null,
+    ): Boolean {
         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         } else {
             0
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgType)
+        return try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgType)
+            postedFallbackNotification = false
+            true
+        } catch (_: Throwable) {
+            if (fallbackReminderId != null && fallbackReminderId > 0L) {
+                ensureFallbackChannel(this)
+                val fallbackNotif = buildAlarmNotification(
+                    context = this,
+                    reminderId = fallbackReminderId,
+                    title = fallbackTitle ?: "Reminder Alarm",
+                    snoozeMinutes = snoozeMinutes ?: 10,
+                    channelId = FALLBACK_CHANNEL_ID,
+                )
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                runCatching { nm.notify(NOTIFICATION_ID, fallbackNotif) }
+                postedFallbackNotification = true
+            }
+            false
+        }
     }
 
     private fun startRinging(reminderId: Long) {
@@ -138,18 +195,26 @@ class AlarmRingingService : Service() {
                     title = activeReminderTitle,
                     snoozeMinutes = settings.snoozeMinutes,
                 )
-                startForegroundCompat(activeNotif)
+                startForegroundCompat(
+                    notification = activeNotif,
+                    fallbackReminderId = activeReminderId,
+                    fallbackTitle = activeReminderTitle,
+                    snoozeMinutes = settings.snoozeMinutes,
+                )
                 AlarmWakeLock.release()
                 return
             }
+            restoreAlarmVolumeIfStale(this)
             AlarmWakeLock.release()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return
         }
 
+        val wasRinging = activeReminderId > 0L
+
         // Auto-snooze any earlier active alarm so concurrent triggers never silently drop it.
-        if (activeReminderId > 0L && activeReminderId != reminderId) {
+        if (wasRinging && activeReminderId != reminderId) {
             val prevSnoozeAt = System.currentTimeMillis() + settings.snoozeMinutes * 60_000L
             val prevUpdated = app.reminderRepository.setAlarmTime(
                 id = activeReminderId,
@@ -162,6 +227,7 @@ class AlarmRingingService : Service() {
         }
 
         stopPlayback()
+        val generation = synchronized(playerLock) { playbackGeneration }
         activeReminderId = reminderId
         activeReminderTitle = reminder.cleanText
         _activeAlarmId.value = reminderId
@@ -172,22 +238,61 @@ class AlarmRingingService : Service() {
             title = reminder.cleanText,
             snoozeMinutes = settings.snoozeMinutes,
         )
-        startForegroundCompat(notification)
-
-        if (settings.ringOnSilent) {
-            raiseAlarmVolumeIfMuted()
+        if (!startForegroundCompat(
+                notification = notification,
+                fallbackReminderId = reminder.id,
+                fallbackTitle = reminder.cleanText,
+                snoozeMinutes = settings.snoozeMinutes,
+            )
+        ) {
+            stopPlayback()
+            abandonAlarmAudioFocus()
+            if (!wasRinging) restoreAlarmVolume()
+            AlarmWakeLock.release()
+            activeReminderId = -1L
+            activeReminderTitle = "Reminder Alarm"
+            _activeAlarmId.value = null
+            stopSelf()
+            return
         }
 
-        val soundUri = resolveRingtoneUri(reminder.ringtoneUri ?: settings.defaultRingtoneUri)
-        startRingtone(soundUri)
+        if (settings.ringOnSilent) {
+            raiseAlarmVolumeIfMuted(allowOverwriteSaved = !wasRinging)
+        }
+
+        requestAlarmAudioFocus()
         startVibration()
         autoSilenceHandler.removeCallbacks(autoSnoozeRunnable)
         autoSilenceHandler.postDelayed(autoSnoozeRunnable, AUTO_SNOOZE_MS)
 
+        val candidates = buildCandidateRingtoneUris(reminder.ringtoneUri ?: settings.defaultRingtoneUri)
         if (settings.speakConfirmations) {
-            voiceSpeaker = LocalVoiceSpeaker(this).also {
-                it.speak("Reminder: ${reminder.cleanText}", forAlarm = true)
+            val ringtoneStarted = AtomicBoolean(false)
+            val launchRingtoneOnce = {
+                autoSilenceHandler.post {
+                    if (ringtoneStarted.compareAndSet(false, true) &&
+                        isCurrentGeneration(generation) &&
+                        activeReminderId == reminderId
+                    ) {
+                        ttsRingtoneRunnable?.let { autoSilenceHandler.removeCallbacks(it) }
+                        ttsRingtoneRunnable = null
+                        startRingtone(candidates, generation)
+                    }
+                }
+                Unit
             }
+            val fallback = Runnable { launchRingtoneOnce() }
+            ttsRingtoneRunnable = fallback
+            autoSilenceHandler.postDelayed(fallback, TTS_MAX_WAIT_MS)
+            voiceSpeaker = LocalVoiceSpeaker(this).also {
+                it.speak(
+                    text = "Reminder: ${reminder.cleanText}",
+                    forAlarm = true,
+                    onDone = launchRingtoneOnce,
+                )
+            }
+        } else {
+            startRingtone(candidates, generation)
         }
 
         AlarmWakeLock.release()
@@ -226,7 +331,9 @@ class AlarmRingingService : Service() {
     }
 
     private fun shutdownAlarm() {
+        postedFallbackNotification = false
         stopPlayback()
+        abandonAlarmAudioFocus()
         restoreAlarmVolume()
         AlarmWakeLock.release()
         activeReminderId = -1L
@@ -240,57 +347,96 @@ class AlarmRingingService : Service() {
 
     override fun onDestroy() {
         stopPlayback()
+        abandonAlarmAudioFocus()
         restoreAlarmVolume()
         AlarmWakeLock.release()
         activeReminderId = -1L
         _activeAlarmId.value = null
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.cancel(NOTIFICATION_ID)
+        if (!postedFallbackNotification) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(NOTIFICATION_ID)
+        }
         super.onDestroy()
     }
 
-    private fun resolveRingtoneUri(customUri: String?): Uri {
-        if (!customUri.isNullOrBlank()) {
-            return Uri.parse(customUri)
-        }
-        return RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+    private fun buildCandidateRingtoneUris(customUri: String?): List<Uri> {
+        return buildList {
+            if (!customUri.isNullOrBlank()) {
+                runCatching { Uri.parse(customUri) }.getOrNull()?.let { add(it) }
+            }
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)?.let { add(it) }
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)?.let { add(it) }
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)?.let { add(it) }
+        }.distinct()
     }
 
-    private fun startRingtone(uri: Uri) {
+    private fun isCurrentGeneration(generation: Int): Boolean {
+        return synchronized(playerLock) { generation == playbackGeneration }
+    }
+
+    private fun startRingtone(candidates: List<Uri>, generation: Int) {
+        if (candidates.isEmpty() || !isCurrentGeneration(generation)) return
+        val appContext = applicationContext
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_ALARM)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
 
-        val player = MediaPlayer()
-        try {
-            player.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-            player.setAudioAttributes(attrs)
-            player.setDataSource(this, uri)
-            player.isLooping = true
-            player.prepare()
-            player.start()
-            mediaPlayer = player
-        } catch (_: Throwable) {
-            player.release()
-            val fallback = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            if (fallback != null && fallback != uri) {
-                val second = MediaPlayer()
+        Thread {
+            for (uri in candidates) {
+                if (!isCurrentGeneration(generation)) return@Thread
+                val player = MediaPlayer()
                 try {
-                    second.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-                    second.setAudioAttributes(attrs)
-                    second.setDataSource(this, fallback)
-                    second.isLooping = true
-                    second.prepare()
-                    second.start()
-                    mediaPlayer = second
+                    player.setWakeMode(appContext, PowerManager.PARTIAL_WAKE_LOCK)
+                    player.setAudioAttributes(attrs)
+                    player.setDataSource(appContext, uri)
+                    player.isLooping = true
+                    player.prepare()
+                    val shouldStart = synchronized(playerLock) {
+                        if (generation != playbackGeneration) {
+                            false
+                        } else {
+                            player.start()
+                            mediaPlayer = player
+                            true
+                        }
+                    }
+                    if (!shouldStart) {
+                        runCatching { player.release() }
+                    }
+                    return@Thread
                 } catch (_: Throwable) {
-                    second.release()
+                    runCatching { player.release() }
                 }
             }
+        }.apply {
+            name = "RemindAlarmPlayer"
+            isDaemon = true
+            start()
         }
+    }
+
+    private fun requestAlarmAudioFocus() {
+        if (audioFocusRequest != null) return
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(attrs)
+            .setOnAudioFocusChangeListener(audioFocusListener)
+            .build()
+        if (runCatching { audio.requestAudioFocus(request) }.isSuccess) {
+            audioFocusRequest = request
+        }
+    }
+
+    private fun abandonAlarmAudioFocus() {
+        val request = audioFocusRequest ?: return
+        audioFocusRequest = null
+        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        runCatching { audio.abandonAudioFocusRequest(request) }
     }
 
     private fun startVibration() {
@@ -310,8 +456,7 @@ class AlarmRingingService : Service() {
         }
     }
 
-    private fun raiseAlarmVolumeIfMuted() {
-        if (runtimePrefs.contains(K_PREV_VOL)) return
+    private fun raiseAlarmVolumeIfMuted(allowOverwriteSaved: Boolean) {
         val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val current = audio.getStreamVolume(AudioManager.STREAM_ALARM)
         if (current == 0) {
@@ -319,46 +464,47 @@ class AlarmRingingService : Service() {
             val target = (max * 0.6f).roundToInt().coerceAtLeast(1)
             try {
                 audio.setStreamVolume(AudioManager.STREAM_ALARM, target, 0)
-                runtimePrefs.edit()
-                    .putInt(K_PREV_VOL, current)
-                    .putInt(K_RAISED_VOL, target)
-                    .apply()
+                val editor = runtimePrefs.edit().putInt(K_RAISED_VOL, target)
+                if (allowOverwriteSaved || !runtimePrefs.contains(K_PREV_VOL)) {
+                    editor.putInt(K_PREV_VOL, current)
+                }
+                editor.commit()
             } catch (_: SecurityException) {
+            }
+        } else if (allowOverwriteSaved && runtimePrefs.contains(K_PREV_VOL)) {
+            val raised = runtimePrefs.getInt(K_RAISED_VOL, -1)
+            if (raised >= 0 && current != raised) {
+                runtimePrefs.edit()
+                    .remove(K_PREV_VOL)
+                    .remove(K_RAISED_VOL)
+                    .commit()
             }
         }
     }
 
     private fun restoreAlarmVolume() {
-        if (!runtimePrefs.contains(K_PREV_VOL)) return
-        val prev = runtimePrefs.getInt(K_PREV_VOL, 0)
-        val raised = runtimePrefs.getInt(K_RAISED_VOL, -1)
-        val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        try {
-            val current = audio.getStreamVolume(AudioManager.STREAM_ALARM)
-            // Respect user volume changes made while the alarm was ringing.
-            if (raised < 0 || current == raised) {
-                audio.setStreamVolume(AudioManager.STREAM_ALARM, prev, 0)
-            }
-        } catch (_: SecurityException) {
-        } finally {
-            runtimePrefs.edit()
-                .remove(K_PREV_VOL)
-                .remove(K_RAISED_VOL)
-                .apply()
-        }
+        restoreAlarmVolumeInternal(this)
     }
 
     private fun stopPlayback() {
         autoSilenceHandler.removeCallbacks(autoSnoozeRunnable)
+        ttsRingtoneRunnable?.let { autoSilenceHandler.removeCallbacks(it) }
+        ttsRingtoneRunnable = null
+
+        val player = synchronized(playerLock) {
+            playbackGeneration++
+            val current = mediaPlayer
+            mediaPlayer = null
+            current
+        }
         try {
-            mediaPlayer?.stop()
+            player?.stop()
         } catch (_: Throwable) {
         }
         try {
-            mediaPlayer?.release()
+            player?.release()
         } catch (_: Throwable) {
         }
-        mediaPlayer = null
 
         try {
             vibrator?.cancel()
@@ -374,6 +520,7 @@ class AlarmRingingService : Service() {
         const val ACTION_START = "com.portfolio.remind.alarm.START"
         const val ACTION_SNOOZE = "com.portfolio.remind.alarm.SNOOZE"
         const val ACTION_DISMISS = "com.portfolio.remind.alarm.DISMISS"
+        const val ACTION_STOP = "com.portfolio.remind.alarm.STOP"
         const val EXTRA_REMINDER_ID = "extra_reminder_id"
 
         const val CHANNEL_ID = "remind_alarm_channel"
@@ -381,12 +528,39 @@ class AlarmRingingService : Service() {
         const val NOTIFICATION_ID = 4101
 
         private const val AUTO_SNOOZE_MS = 10 * 60_000L
+        private const val TTS_MAX_WAIT_MS = 6_000L
         private const val RUNTIME_PREFS = "remind_alarm_runtime"
         private const val K_PREV_VOL = "saved_prev_alarm_vol"
         private const val K_RAISED_VOL = "saved_raised_alarm_vol"
 
         private val _activeAlarmId = MutableStateFlow<Long?>(null)
         val activeAlarmId: StateFlow<Long?> = _activeAlarmId.asStateFlow()
+
+        fun restoreAlarmVolumeIfStale(context: Context) {
+            if (_activeAlarmId.value != null) return
+            restoreAlarmVolumeInternal(context.applicationContext)
+        }
+
+        private fun restoreAlarmVolumeInternal(context: Context) {
+            val prefs = context.getSharedPreferences(RUNTIME_PREFS, Context.MODE_PRIVATE)
+            if (!prefs.contains(K_PREV_VOL)) return
+            val prev = prefs.getInt(K_PREV_VOL, 0)
+            val raised = prefs.getInt(K_RAISED_VOL, -1)
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            try {
+                val current = audio.getStreamVolume(AudioManager.STREAM_ALARM)
+                // Respect user volume changes made while the alarm was ringing.
+                if (raised < 0 || current == raised) {
+                    audio.setStreamVolume(AudioManager.STREAM_ALARM, prev, 0)
+                }
+            } catch (_: SecurityException) {
+            } finally {
+                prefs.edit()
+                    .remove(K_PREV_VOL)
+                    .remove(K_RAISED_VOL)
+                    .commit()
+            }
+        }
 
         fun ensureChannel(context: Context) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

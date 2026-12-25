@@ -16,9 +16,14 @@ import kotlin.math.sqrt
  */
 class WavAudioRecorder {
 
+    private class ActiveCapture(val record: AudioRecord) {
+        var releaseDeferred = false
+        var released = false
+    }
+
+    private val recordLock = Any()
     private val recording = AtomicBoolean(false)
-    @Volatile
-    private var audioRecord: AudioRecord? = null
+    private var activeCapture: ActiveCapture? = null
     private var captureThread: Thread? = null
     private val pcmBuffer = ByteArrayOutputStream()
 
@@ -28,76 +33,108 @@ class WavAudioRecorder {
         onMaxDurationReached: (() -> Unit)? = null,
         onPcmChunk: ((ByteArray, Int) -> Unit)? = null,
     ): Boolean {
-        if (recording.get()) return true
+        if (!recording.compareAndSet(false, true)) return true
         val minBytes = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_ENCODING)
-        if (minBytes <= 0) return false
+        if (minBytes <= 0) {
+            recording.set(false)
+            return false
+        }
         val readSize = minBytes.coerceAtLeast(SAMPLE_RATE / 10)
 
         val record = tryBuildRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION, readSize)
             ?: tryBuildRecorder(MediaRecorder.AudioSource.MIC, readSize)
-            ?: return false
+        if (record == null) {
+            recording.set(false)
+            return false
+        }
 
         synchronized(pcmBuffer) {
             pcmBuffer.reset()
         }
 
-        audioRecord = record
-        recording.set(true)
+        val capture = ActiveCapture(record)
+        synchronized(recordLock) {
+            activeCapture = capture
+        }
         try {
             record.startRecording()
         } catch (_: Throwable) {
             recording.set(false)
-            releaseRecord()
+            synchronized(recordLock) {
+                if (activeCapture === capture) activeCapture = null
+                if (!capture.released) {
+                    capture.released = true
+                    runCatching { record.release() }
+                }
+            }
             return false
         }
 
-        captureThread = Thread {
+        val thread = Thread {
             val chunk = ByteArray(readSize)
             var totalBytes = 0
-            while (recording.get()) {
-                val read = record.read(chunk, 0, chunk.size)
-                if (read > 0) {
-                    val remaining = MAX_PCM_BYTES - totalBytes
-                    if (remaining <= 0) {
+            try {
+                while (recording.get()) {
+                    val read = record.read(chunk, 0, chunk.size)
+                    if (read < 0) {
                         recording.set(false)
-                        onMaxDurationReached?.invoke()
                         break
                     }
-                    val toWrite = read.coerceAtMost(remaining)
-                    synchronized(pcmBuffer) {
-                        pcmBuffer.write(chunk, 0, toWrite)
+                    if (read > 0) {
+                        val remaining = MAX_PCM_BYTES - totalBytes
+                        if (remaining <= 0) {
+                            recording.set(false)
+                            onMaxDurationReached?.invoke()
+                            break
+                        }
+                        val toWrite = read.coerceAtMost(remaining)
+                        synchronized(pcmBuffer) {
+                            pcmBuffer.write(chunk, 0, toWrite)
+                        }
+                        totalBytes += toWrite
+                        onPcmChunk?.invoke(chunk, toWrite)
+                        onRmsNormalized(computeNormalizedRms(chunk, toWrite))
+                        if (totalBytes >= MAX_PCM_BYTES) {
+                            recording.set(false)
+                            onMaxDurationReached?.invoke()
+                            break
+                        }
                     }
-                    totalBytes += toWrite
-                    onPcmChunk?.invoke(chunk, toWrite)
-                    onRmsNormalized(computeNormalizedRms(chunk, toWrite))
-                    if (totalBytes >= MAX_PCM_BYTES) {
-                        recording.set(false)
-                        onMaxDurationReached?.invoke()
-                        break
+                }
+            } finally {
+                val shouldRelease = synchronized(recordLock) {
+                    if (capture.releaseDeferred && !capture.released) {
+                        capture.released = true
+                        true
+                    } else {
+                        false
                     }
+                }
+                if (shouldRelease) {
+                    runCatching { record.release() }
                 }
             }
         }.apply {
             name = "RemindWavRecorder"
-            start()
         }
+        synchronized(recordLock) {
+            if (!recording.get()) {
+                if (activeCapture === capture) activeCapture = null
+                if (!capture.released) {
+                    capture.released = true
+                    runCatching { record.stop() }
+                    runCatching { record.release() }
+                }
+                return false
+            }
+            captureThread = thread
+        }
+        thread.start()
         return true
     }
 
     fun stopAndBuildWav(): ByteArray {
-        recording.set(false)
-        try {
-            audioRecord?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            captureThread?.join(600L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-        captureThread = null
-        releaseRecord()
-
+        stopAndReleaseCapture(joinTimeoutMs = 600L)
         val pcm = synchronized(pcmBuffer) {
             val data = pcmBuffer.toByteArray()
             pcmBuffer.reset()
@@ -107,20 +144,48 @@ class WavAudioRecorder {
     }
 
     fun cancel() {
-        recording.set(false)
-        try {
-            audioRecord?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            captureThread?.join(400L)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
-        captureThread = null
-        releaseRecord()
+        stopAndReleaseCapture(joinTimeoutMs = 400L)
         synchronized(pcmBuffer) {
             pcmBuffer.reset()
+        }
+    }
+
+    private fun stopAndReleaseCapture(joinTimeoutMs: Long) {
+        recording.set(false)
+        val capture: ActiveCapture?
+        val thread: Thread?
+        synchronized(recordLock) {
+            capture = activeCapture
+            activeCapture = null
+            thread = captureThread
+            captureThread = null
+        }
+        if (capture != null) {
+            runCatching { capture.record.stop() }
+        }
+        if (thread != null) {
+            try {
+                thread.join(joinTimeoutMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        if (capture != null) {
+            val threadStillAlive = thread?.isAlive == true
+            val shouldRelease = synchronized(recordLock) {
+                if (capture.released) {
+                    false
+                } else if (threadStillAlive) {
+                    capture.releaseDeferred = true
+                    false
+                } else {
+                    capture.released = true
+                    true
+                }
+            }
+            if (shouldRelease) {
+                runCatching { capture.record.release() }
+            }
         }
     }
 
@@ -135,18 +200,6 @@ class WavAudioRecorder {
         } catch (_: Throwable) {
             null
         }
-    }
-
-    private fun releaseRecord() {
-        try {
-            audioRecord?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            audioRecord?.release()
-        } catch (_: Throwable) {
-        }
-        audioRecord = null
     }
 
     private fun computeNormalizedRms(data: ByteArray, length: Int): Float {

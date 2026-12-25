@@ -78,4 +78,18 @@ class GeminiLiveProtocolTest {
         replace.onFinal("")
         assertEquals("Buy milk tomorrow at noon", replace.liveDisplayText())
     }
+
+    @Test
+    fun reducerPreservesIncrementalInterimAndDeduplicatesCumulativeInterim() {
+        val append = TranscriptReducer(replaceOnFinal = false)
+        append.onFinal("Buy milk")
+        append.onInterim("at 6 pm")
+        assertEquals("Buy milk at 6 pm", append.bestFinalText())
+        assertEquals("Buy milk at 6 pm", append.liveDisplayText())
+
+        val replace = TranscriptReducer(replaceOnFinal = true)
+        replace.onFinal("Buy milk")
+        replace.onInterim("Buy milk at 7 pm")
+        assertEquals("Buy milk at 7 pm", replace.liveDisplayText())
+    }
 }

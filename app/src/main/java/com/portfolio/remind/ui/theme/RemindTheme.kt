@@ -1,5 +1,8 @@
 package com.portfolio.remind.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -8,10 +11,13 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.IntOffset
+import androidx.core.view.WindowCompat
 import com.portfolio.remind.model.ThemeMode
 
 @Immutable
@@ -24,7 +30,9 @@ data class RemindColors(
     val primary: Color,
     val onPrimary: Color,
     val primaryContainer: Color,
+    val onPrimaryContainer: Color,
     val error: Color,
+    val onError: Color,
     val errorContainer: Color,
     val onErrorContainer: Color,
     val success: Color,
@@ -43,10 +51,12 @@ private val LightRemindColors = RemindColors(
     primary = Color(0xFF0037B0),
     onPrimary = Color(0xFFFFFFFF),
     primaryContainer = Color(0xFFE4EAFF),
-    error = Color(0xFFDC2626),
+    onPrimaryContainer = Color(0xFF001A5C),
+    error = Color(0xFFB91C1C),
+    onError = Color(0xFFFFFFFF),
     errorContainer = Color(0xFFFEE2E2),
     onErrorContainer = Color(0xFF7F1D1D),
-    success = Color(0xFF15803D),
+    success = Color(0xFF166534),
     successContainer = Color(0xFFDCFCE7),
     outlineVariant = Color(0xFFC9CDDC),
     onSurface = Color(0xFF111827),
@@ -62,7 +72,9 @@ private val DarkRemindColors = RemindColors(
     primary = Color(0xFFB7C4FF),
     onPrimary = Color(0xFF00216E),
     primaryContainer = Color(0xFF182A5E),
-    error = Color(0xFFFF453A),
+    onPrimaryContainer = Color(0xFFDDE4FF),
+    error = Color(0xFFFF6961),
+    onError = Color(0xFF1C0000),
     errorContainer = Color(0xFF3B0A0A),
     onErrorContainer = Color(0xFFFFB4AB),
     success = Color(0xFF4ADE80),
@@ -82,6 +94,12 @@ object RemindMotion {
 
 fun TextStyle.tabularNums(): TextStyle = copy(fontFeatureSettings = "tnum")
 
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 @Composable
 fun RemindTheme(
     themeMode: ThemeMode,
@@ -93,35 +111,75 @@ fun RemindTheme(
         ThemeMode.OLED_DARK -> true
     }
     val palette = if (useDark) DarkRemindColors else LightRemindColors
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val activity = view.context.findActivity() ?: return@SideEffect
+            val controller = WindowCompat.getInsetsController(activity.window, view)
+            controller.isAppearanceLightStatusBars = !useDark
+            controller.isAppearanceLightNavigationBars = !useDark
+        }
+    }
+
     val m3Scheme = if (useDark) {
         darkColorScheme(
             primary = palette.primary,
             onPrimary = palette.onPrimary,
             primaryContainer = palette.primaryContainer,
-            background = palette.background,
-            surface = palette.surfaceCard,
-            surfaceVariant = palette.surfaceLow,
-            onSurface = palette.onSurface,
-            onSurfaceVariant = palette.onSurfaceVariant,
+            onPrimaryContainer = palette.onPrimaryContainer,
+            secondary = palette.primary,
+            onSecondary = palette.onPrimary,
+            secondaryContainer = palette.primaryContainer,
+            onSecondaryContainer = palette.onPrimaryContainer,
+            tertiary = palette.success,
+            onTertiary = Color(0xFF00210B),
             error = palette.error,
+            onError = palette.onError,
             errorContainer = palette.errorContainer,
             onErrorContainer = palette.onErrorContainer,
+            background = palette.background,
+            onBackground = palette.onSurface,
+            surface = palette.surfaceCard,
+            onSurface = palette.onSurface,
+            surfaceVariant = palette.surfaceLow,
+            onSurfaceVariant = palette.onSurfaceVariant,
+            outline = Color(0xFF4B5063),
             outlineVariant = palette.outlineVariant,
+            surfaceContainerLowest = Color(0xFF000000),
+            surfaceContainerLow = palette.surfaceLow,
+            surfaceContainer = palette.surfaceCard,
+            surfaceContainerHigh = palette.surfaceElevated,
+            surfaceContainerHighest = Color(0xFF262936),
         )
     } else {
         lightColorScheme(
             primary = palette.primary,
             onPrimary = palette.onPrimary,
             primaryContainer = palette.primaryContainer,
-            background = palette.background,
-            surface = palette.surfaceCard,
-            surfaceVariant = palette.surfaceLow,
-            onSurface = palette.onSurface,
-            onSurfaceVariant = palette.onSurfaceVariant,
+            onPrimaryContainer = palette.onPrimaryContainer,
+            secondary = palette.primary,
+            onSecondary = palette.onPrimary,
+            secondaryContainer = palette.primaryContainer,
+            onSecondaryContainer = palette.onPrimaryContainer,
+            tertiary = palette.success,
+            onTertiary = Color(0xFFFFFFFF),
             error = palette.error,
+            onError = palette.onError,
             errorContainer = palette.errorContainer,
             onErrorContainer = palette.onErrorContainer,
+            background = palette.background,
+            onBackground = palette.onSurface,
+            surface = palette.surfaceCard,
+            onSurface = palette.onSurface,
+            surfaceVariant = palette.surfaceLow,
+            onSurfaceVariant = palette.onSurfaceVariant,
+            outline = Color(0xFF7B8296),
             outlineVariant = palette.outlineVariant,
+            surfaceContainerLowest = Color(0xFFFFFFFF),
+            surfaceContainerLow = palette.surfaceLow,
+            surfaceContainer = palette.surfaceCard,
+            surfaceContainerHigh = Color(0xFFE9ECF5),
+            surfaceContainerHighest = Color(0xFFE1E5F0),
         )
     }
 

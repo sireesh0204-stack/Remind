@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,8 +28,11 @@ import com.portfolio.remind.ui.theme.RemindTheme
 import com.portfolio.remind.voice.GeminiLiveTranscribeEngine
 import com.portfolio.remind.voice.LocalVoiceSpeaker
 import com.portfolio.remind.voice.OnDeviceStreamingRecognizer
+import com.portfolio.remind.voice.VoiceIdleTracker
 import com.portfolio.remind.voice.WavAudioRecorder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -43,11 +47,16 @@ class VoiceOverlayActivity : ComponentActivity() {
     private var voiceSpeaker: LocalVoiceSpeaker? = null
     private var activeStrategy: CaptureStrategy = CaptureStrategy.OFFLINE_LOCAL_STREAM
     private var activeMode: CaptureSource = CaptureSource.OFFLINE_LOCAL
+    @Volatile
     private var latestPartial: String = ""
     private var isProcessing = false
     private var isPreparingCapture = false
+    private var isFinalizingOffline = false
     private var forceOfflineStreamingOnNextRetry = false
     private val sessionCounter = AtomicInteger(0)
+    private val idleTracker = VoiceIdleTracker()
+    private var idleAutoSaveJob: Job? = null
+    private var offlineStopFallbackJob: Job? = null
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -108,6 +117,7 @@ class VoiceOverlayActivity : ComponentActivity() {
     private fun beginCapture() {
         stopActiveCapture()
         isProcessing = false
+        isFinalizingOffline = false
         val sessionId = sessionCounter.incrementAndGet()
         val app = application as RemindApplication
         val settings = app.settingsRepository.current
@@ -174,10 +184,12 @@ class VoiceOverlayActivity : ComponentActivity() {
                     modelId = settings.activeVoiceModelId,
                 )
                 liveEngine = engine
+                idleTracker.reset(SystemClock.elapsedRealtime())
                 engine.start(
                     onLiveText = { text ->
                         if (sessionId != sessionCounter.get()) return@start
                         latestPartial = text
+                        idleTracker.onTranscript(text, SystemClock.elapsedRealtime())
                         runOnUiThread {
                             if (sessionId != sessionCounter.get()) return@runOnUiThread
                             val cur = uiState
@@ -205,6 +217,9 @@ class VoiceOverlayActivity : ComponentActivity() {
                 wavRecorder = recorder
                 val ok = recorder.start(
                     onRmsNormalized = { rms ->
+                        if (sessionId == sessionCounter.get()) {
+                            idleTracker.onRms(rms, SystemClock.elapsedRealtime(), useRmsWhenTranscriptPresent = false)
+                        }
                         runOnUiThread {
                             if (sessionId != sessionCounter.get()) return@runOnUiThread
                             val cur = uiState
@@ -238,13 +253,18 @@ class VoiceOverlayActivity : ComponentActivity() {
                     rmsLevel = 0.2f,
                     isCloudWavMode = false,
                 )
+                startIdleAutoSaveTimer(sessionId)
             }
 
             CaptureStrategy.CLOUD_WAV_REST -> {
                 val recorder = WavAudioRecorder()
                 wavRecorder = recorder
+                idleTracker.reset(SystemClock.elapsedRealtime())
                 val ok = recorder.start(
                     onRmsNormalized = { rms ->
+                        if (sessionId == sessionCounter.get()) {
+                            idleTracker.onRms(rms, SystemClock.elapsedRealtime(), useRmsWhenTranscriptPresent = true)
+                        }
                         runOnUiThread {
                             if (sessionId != sessionCounter.get()) return@runOnUiThread
                             val cur = uiState
@@ -269,10 +289,11 @@ class VoiceOverlayActivity : ComponentActivity() {
                 }
                 uiState = VoiceOverlayState.Listening(
                     modeLabel = label,
-                    partialText = "Recording... tap Stop & Send when done",
+                    partialText = "Listening...",
                     rmsLevel = 0.25f,
                     isCloudWavMode = true,
                 )
+                startIdleAutoSaveTimer(sessionId)
             }
 
             CaptureStrategy.OFFLINE_LOCAL_STREAM -> {
@@ -294,11 +315,13 @@ class VoiceOverlayActivity : ComponentActivity() {
         )
         val recognizer = OnDeviceStreamingRecognizer(this)
         streamingRecognizer = recognizer
+        idleTracker.reset(SystemClock.elapsedRealtime())
         recognizer.startListening(
             preferOffline = preferOffline,
             onPartial = { text ->
                 if (sessionId != sessionCounter.get()) return@startListening
                 latestPartial = text
+                idleTracker.onTranscript(text, SystemClock.elapsedRealtime())
                 runOnUiThread {
                     if (sessionId != sessionCounter.get()) return@runOnUiThread
                     val cur = uiState
@@ -318,6 +341,7 @@ class VoiceOverlayActivity : ComponentActivity() {
             },
             onRmsNormalized = { rms ->
                 if (sessionId != sessionCounter.get()) return@startListening
+                idleTracker.onRms(rms, SystemClock.elapsedRealtime(), useRmsWhenTranscriptPresent = false)
                 runOnUiThread {
                     if (sessionId != sessionCounter.get()) return@runOnUiThread
                     val cur = uiState
@@ -333,14 +357,33 @@ class VoiceOverlayActivity : ComponentActivity() {
                     if (latestPartial.isNotBlank()) {
                         handleFinalTranscript(sessionId, latestPartial)
                     } else {
+                        stopActiveCapture()
                         uiState = VoiceOverlayState.Error(message)
                     }
                 }
             },
         )
+        startIdleAutoSaveTimer(sessionId)
     }
 
-    private fun stopCaptureAndProcess() {
+    private fun startIdleAutoSaveTimer(sessionId: Int) {
+        idleAutoSaveJob?.cancel()
+        idleAutoSaveJob = lifecycleScope.launch {
+            while (sessionId == sessionCounter.get() && !isProcessing && !isFinishing && !isDestroyed) {
+                val remaining = idleTracker.remainingMs(SystemClock.elapsedRealtime())
+                if (remaining <= 0L) {
+                    stopCaptureAndProcess(fromIdleTimeout = true)
+                    break
+                }
+                delay(remaining.coerceAtMost(200L))
+            }
+        }
+    }
+
+    private fun stopCaptureAndProcess(fromIdleTimeout: Boolean = false) {
+        if (isProcessing) return
+        idleAutoSaveJob?.cancel()
+        idleAutoSaveJob = null
         val sessionId = sessionCounter.get()
         val app = application as RemindApplication
 
@@ -358,15 +401,17 @@ class VoiceOverlayActivity : ComponentActivity() {
                 ),
                 transcript = latestPartial,
             )
+            val finishTimeoutMs = if (fromIdleTimeout && latestPartial.isBlank()) 1_200L else 3_500L
             app.appScope.launch {
+                val recorderCleanup = launch(Dispatchers.IO) { recorder?.cancel() }
                 try {
-                    withContext(Dispatchers.IO) { recorder?.cancel() }
-                    val finalText = activeLive.finishAndAwaitFinal(timeoutMs = 5_000L)
+                    val finalText = activeLive.finishAndAwaitFinal(timeoutMs = finishTimeoutMs)
                         .ifBlank { latestPartial.trim() }
+                    recorderCleanup.join()
                     if (finalText.isBlank()) {
                         withContext(Dispatchers.Main) {
-                            forceOfflineStreamingOnNextRetry = true
                             if (sessionId == sessionCounter.get()) {
+                                forceOfflineStreamingOnNextRetry = true
                                 isProcessing = false
                                 uiState = VoiceOverlayState.Error("No speech received. Tap Try Again for offline speech.")
                             }
@@ -375,10 +420,12 @@ class VoiceOverlayActivity : ComponentActivity() {
                     }
                     processTranscriptInScope(app, sessionId, finalText)
                 } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    recorderCleanup.join()
                     val summary = t::class.simpleName ?: "Error"
                     withContext(Dispatchers.Main) {
-                        forceOfflineStreamingOnNextRetry = true
                         if (sessionId == sessionCounter.get()) {
+                            forceOfflineStreamingOnNextRetry = true
                             isProcessing = false
                             uiState = VoiceOverlayState.Error("Live stream failed ($summary). Tap Try Again.")
                         }
@@ -405,8 +452,8 @@ class VoiceOverlayActivity : ComponentActivity() {
                     val wavBytes = withContext(Dispatchers.IO) { recorder.stopAndBuildWav() }
                     if (!online) {
                         withContext(Dispatchers.Main) {
-                            forceOfflineStreamingOnNextRetry = true
                             if (sessionId == sessionCounter.get()) {
+                                forceOfflineStreamingOnNextRetry = true
                                 isProcessing = false
                                 uiState = VoiceOverlayState.Error(
                                     "Phone is offline. Tap Try Again for offline speech.",
@@ -419,8 +466,8 @@ class VoiceOverlayActivity : ComponentActivity() {
                     val voiceKey = voiceProvider?.let { app.settingsRepository.getProviderKey(it.id) }.orEmpty()
                     if (voiceProvider == null || voiceKey.isBlank()) {
                         withContext(Dispatchers.Main) {
-                            forceOfflineStreamingOnNextRetry = true
                             if (sessionId == sessionCounter.get()) {
+                                forceOfflineStreamingOnNextRetry = true
                                 isProcessing = false
                                 uiState = VoiceOverlayState.Error(
                                     "API key missing for transcription. Tap Try Again for offline speech.",
@@ -438,8 +485,8 @@ class VoiceOverlayActivity : ComponentActivity() {
                     val rawText = transcriptRes.getOrElse { err ->
                         val summary = err::class.simpleName ?: "Error"
                         withContext(Dispatchers.Main) {
-                            forceOfflineStreamingOnNextRetry = true
                             if (sessionId == sessionCounter.get()) {
+                                forceOfflineStreamingOnNextRetry = true
                                 isProcessing = false
                                 uiState = VoiceOverlayState.Error(
                                     "Cloud transcription failed ($summary). Tap Try Again for offline speech.",
@@ -450,8 +497,8 @@ class VoiceOverlayActivity : ComponentActivity() {
                     }
                     if (rawText.isBlank()) {
                         withContext(Dispatchers.Main) {
-                            forceOfflineStreamingOnNextRetry = true
                             if (sessionId == sessionCounter.get()) {
+                                forceOfflineStreamingOnNextRetry = true
                                 isProcessing = false
                                 uiState = VoiceOverlayState.Error(
                                     "No words were transcribed. Tap Try Again for offline speech.",
@@ -475,10 +522,11 @@ class VoiceOverlayActivity : ComponentActivity() {
                         sourceOverride = CaptureSource.CLOUD_API,
                     )
                 } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
                     val summary = t::class.simpleName ?: "Error"
                     withContext(Dispatchers.Main) {
-                        forceOfflineStreamingOnNextRetry = true
                         if (sessionId == sessionCounter.get()) {
+                            forceOfflineStreamingOnNextRetry = true
                             isProcessing = false
                             uiState = VoiceOverlayState.Error(
                                 "Could not process audio ($summary). Tap Try Again for offline speech.",
@@ -493,17 +541,37 @@ class VoiceOverlayActivity : ComponentActivity() {
         // Branch 3: Android on-device streaming recognizer
         val recognizer = streamingRecognizer
         if (recognizer != null) {
-            recognizer.stopListening()
             if (latestPartial.isNotBlank()) {
                 streamingRecognizer?.destroy()
                 streamingRecognizer = null
                 handleFinalTranscript(sessionId, latestPartial)
+            } else {
+                if (isFinalizingOffline) return
+                isFinalizingOffline = true
+                val settings = app.settingsRepository.current
+                uiState = VoiceOverlayState.Processing(
+                    VoiceCaptureOrchestrator.strategyLabel(activeStrategy, settings.activeVoiceModelId),
+                    "Finalizing speech...",
+                )
+                recognizer.stopListening()
+                offlineStopFallbackJob?.cancel()
+                offlineStopFallbackJob = lifecycleScope.launch {
+                    delay(2_000L)
+                    if (sessionId == sessionCounter.get() && !isProcessing && !isFinishing && !isDestroyed) {
+                        stopActiveCapture()
+                        uiState = VoiceOverlayState.Error("No speech detected. Tap Try Again.")
+                    }
+                }
             }
         }
     }
 
     private fun handleFinalTranscript(sessionId: Int, rawText: String) {
         if (isProcessing) return
+        idleAutoSaveJob?.cancel()
+        idleAutoSaveJob = null
+        offlineStopFallbackJob?.cancel()
+        offlineStopFallbackJob = null
         isProcessing = true
         streamingRecognizer?.destroy()
         streamingRecognizer = null
@@ -555,7 +623,8 @@ class VoiceOverlayActivity : ComponentActivity() {
                     presentSavedResult(app, sessionId, saved, result.fallbackNote)
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             val fallbackDraft = draft
             withContext(Dispatchers.Main) {
                 if (sessionId == sessionCounter.get()) {
@@ -604,8 +673,8 @@ class VoiceOverlayActivity : ComponentActivity() {
                 ),
             )
         }
-        if (hasValidFutureTime && trigger != null) {
-            app.alarmScheduler.schedule(saved)
+        if (hasValidFutureTime && trigger != null && saved.id > 0L) {
+            runCatching { app.alarmScheduler.schedule(saved) }
         }
         return saved
     }
@@ -692,7 +761,8 @@ class VoiceOverlayActivity : ComponentActivity() {
                         }
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 withContext(Dispatchers.Main) {
                     if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
                         uiState = VoiceOverlayState.Error("Could not set alarm time. Please open Remind to edit.")
@@ -716,7 +786,12 @@ class VoiceOverlayActivity : ComponentActivity() {
     }
 
     private fun stopActiveCapture() {
+        idleAutoSaveJob?.cancel()
+        idleAutoSaveJob = null
+        offlineStopFallbackJob?.cancel()
+        offlineStopFallbackJob = null
         isPreparingCapture = false
+        isFinalizingOffline = false
         streamingRecognizer?.destroy()
         streamingRecognizer = null
         liveEngine?.cancel()

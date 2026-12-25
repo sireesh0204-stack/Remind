@@ -1,5 +1,6 @@
 package com.portfolio.remind.ui
 
+import android.text.format.DateFormat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -8,13 +9,18 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Alarm
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -31,6 +37,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,23 +46,31 @@ import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.portfolio.remind.domain.LocalTimeParser
 import com.portfolio.remind.model.ReminderItem
 import com.portfolio.remind.ui.theme.remindColors
 import com.portfolio.remind.ui.theme.tabularNums
+import kotlinx.coroutines.delay
 import java.time.Instant
+import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.ZonedDateTime
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -70,23 +85,42 @@ fun QuickFixSheet(
     onDismiss: () -> Unit,
     onSave: (cleanText: String, triggerAtMillis: Long?, ringtoneUri: String?, ringtoneTitle: String?) -> Unit,
     onDelete: (() -> Unit)?,
+    hasPickedRingtone: Boolean = false,
 ) {
     val colors = remindColors()
+    val context = LocalContext.current
+    val is24Hour = DateFormat.is24HourFormat(context)
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var noteText by remember(initialReminder?.id) {
+    var noteText by rememberSaveable(initialReminder?.id) {
         mutableStateOf(initialReminder?.cleanText.orEmpty())
     }
-    var pickedTimeMillis by remember(initialReminder?.id) {
+    var pickedTimeMillis by rememberSaveable(initialReminder?.id) {
         mutableStateOf(initialReminder?.triggerAtMillis)
     }
-    var showDatePicker by remember { mutableStateOf(false) }
-    var showTimePicker by remember { mutableStateOf(false) }
-    var pendingDateMillis by remember { mutableStateOf<Long?>(null) }
-    var timeError by remember { mutableStateOf<String?>(null) }
+    var showDatePicker by rememberSaveable(initialReminder?.id) { mutableStateOf(false) }
+    var showTimePicker by rememberSaveable(initialReminder?.id) { mutableStateOf(false) }
+    var pendingDateMillis by rememberSaveable(initialReminder?.id) { mutableStateOf<Long?>(null) }
+    var timeError by rememberSaveable(initialReminder?.id) { mutableStateOf<String?>(null) }
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    val activeRingtoneUri = selectedRingtoneUri ?: initialReminder?.ringtoneUri ?: defaultRingtoneUri
-    val activeRingtoneTitle = selectedRingtoneTitle ?: initialReminder?.ringtoneTitle ?: defaultRingtoneTitle
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(5_000L)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
+
+    val activeRingtoneUri = if (hasPickedRingtone) {
+        selectedRingtoneUri
+    } else {
+        initialReminder?.ringtoneUri ?: defaultRingtoneUri
+    }
+    val activeRingtoneTitle = if (hasPickedRingtone) {
+        selectedRingtoneTitle ?: defaultRingtoneTitle
+    } else {
+        initialReminder?.ringtoneTitle ?: defaultRingtoneTitle
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -96,9 +130,11 @@ fun QuickFixSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.displayCutout)
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp)
-                .imePadding(),
+                .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(
@@ -111,8 +147,12 @@ fun QuickFixSheet(
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     color = colors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (pickedTimeMillis == null) {
+                    Spacer(Modifier.width(8.dp))
                     Surface(
                         color = colors.errorContainer,
                         shape = RoundedCornerShape(999.dp),
@@ -133,6 +173,7 @@ fun QuickFixSheet(
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = colors.error,
+                                maxLines = 1,
                             )
                         }
                     }
@@ -158,11 +199,12 @@ fun QuickFixSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Row(
+                        modifier = Modifier.weight(1f, fill = false),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -172,16 +214,26 @@ fun QuickFixSheet(
                             tint = if (pickedTimeMillis != null) colors.primary else colors.error,
                         )
                         Text(
-                            text = pickedTimeMillis?.let { TimeFormatters.formatAlarmBadge(it) }
-                                ?: "No alarm time set",
+                            text = pickedTimeMillis?.let {
+                                TimeFormatters.formatAlarmBadge(it, is24Hour = is24Hour, nowMillis = nowMillis)
+                            } ?: "No alarm time set",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (pickedTimeMillis != null) colors.onSurface else colors.error,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                             style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
                         )
                     }
                     if (pickedTimeMillis != null) {
-                        TextButton(onClick = { pickedTimeMillis = null }) {
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(
+                            onClick = {
+                                pickedTimeMillis = null
+                                timeError = null
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
                             Text("Clear")
                         }
                     }
@@ -205,6 +257,9 @@ fun QuickFixSheet(
                 )
             }
 
+            val nowZdt = remember(nowMillis) {
+                ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), ZoneId.systemDefault())
+            }
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -222,7 +277,7 @@ fun QuickFixSheet(
                     timeError = null
                     pickedTimeMillis = TimeFormatters.plusMinutes(60)
                 }
-                QuickTimeChip(TimeFormatters.tonightChipLabel(19)) {
+                QuickTimeChip(TimeFormatters.tonightChipLabel(19, nowZdt)) {
                     timeError = null
                     pickedTimeMillis = TimeFormatters.tonightAt(19, 0)
                 }
@@ -236,7 +291,7 @@ fun QuickFixSheet(
                 onClick = { showDatePicker = true },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp),
+                    .heightIn(min = 48.dp),
                 shape = RoundedCornerShape(14.dp),
                 border = BorderStroke(1.dp, colors.outlineVariant),
             ) {
@@ -265,6 +320,7 @@ fun QuickFixSheet(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Row(
+                        modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -273,7 +329,7 @@ fun QuickFixSheet(
                             contentDescription = null,
                             tint = colors.primary,
                         )
-                        Column {
+                        Column(modifier = Modifier.weight(1f, fill = false)) {
                             Text(
                                 text = "Alarm Ringtone",
                                 fontSize = 12.sp,
@@ -284,9 +340,12 @@ fun QuickFixSheet(
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = colors.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
+                    Spacer(Modifier.width(8.dp))
                     Text(
                         text = "Change",
                         fontSize = 13.sp,
@@ -303,7 +362,7 @@ fun QuickFixSheet(
                 if (onDelete != null) {
                     OutlinedButton(
                         onClick = onDelete,
-                        modifier = Modifier.height(52.dp),
+                        modifier = Modifier.heightIn(min = 52.dp),
                         shape = RoundedCornerShape(16.dp),
                         border = BorderStroke(1.dp, colors.error.copy(alpha = 0.5f)),
                     ) {
@@ -316,17 +375,23 @@ fun QuickFixSheet(
                 }
                 Button(
                     onClick = {
-                        onSave(
-                            noteText.trim(),
-                            pickedTimeMillis,
-                            activeRingtoneUri,
-                            activeRingtoneTitle,
-                        )
+                        val currentTime = pickedTimeMillis
+                        if (currentTime != null && !LocalTimeParser.isValidFutureTrigger(currentTime)) {
+                            timeError = "Alarm time is in the past. Choose a future time or tap Clear."
+                        } else {
+                            timeError = null
+                            onSave(
+                                noteText.trim(),
+                                currentTime,
+                                activeRingtoneUri,
+                                activeRingtoneTitle,
+                            )
+                        }
                     },
                     enabled = noteText.isNotBlank(),
                     modifier = Modifier
                         .weight(1f)
-                        .height(52.dp),
+                        .heightIn(min = 52.dp),
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.primary,
@@ -344,11 +409,27 @@ fun QuickFixSheet(
     }
 
     if (showDatePicker) {
-        val seedUtcMillis = remember(pickedTimeMillis) {
-            TimeFormatters.localDateUtcMidnightMillis(pickedTimeMillis)
+        val todayUtcMidnight = remember {
+            TimeFormatters.localDateUtcMidnightMillis(null)
+        }
+        val currentYear = remember { LocalDate.now().year }
+        val selectableDates = remember(todayUtcMidnight, currentYear) {
+            object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long): Boolean {
+                    return utcTimeMillis >= todayUtcMidnight
+                }
+
+                override fun isSelectableYear(year: Int): Boolean {
+                    return year >= currentYear
+                }
+            }
+        }
+        val seedUtcMillis = remember(pickedTimeMillis, todayUtcMidnight) {
+            TimeFormatters.localDateUtcMidnightMillis(pickedTimeMillis).coerceAtLeast(todayUtcMidnight)
         }
         val dateState = rememberDatePickerState(
             initialSelectedDateMillis = seedUtcMillis,
+            selectableDates = selectableDates,
         )
         DatePickerDialog(
             onDismissRequest = { showDatePicker = false },
@@ -372,6 +453,7 @@ fun QuickFixSheet(
     }
 
     if (showTimePicker) {
+        var timePickerError by rememberSaveable(showTimePicker) { mutableStateOf<String?>(null) }
         val seed = remember(pickedTimeMillis) {
             val zdt = ZonedDateTime.ofInstant(
                 Instant.ofEpochMilli(pickedTimeMillis ?: (System.currentTimeMillis() + 30 * 60_000L)),
@@ -382,28 +464,45 @@ fun QuickFixSheet(
         val timeState = rememberTimePickerState(
             initialHour = seed.hour,
             initialMinute = seed.minute,
-            is24Hour = false,
+            is24Hour = is24Hour,
         )
         AlertDialog(
             onDismissRequest = { showTimePicker = false },
             title = { Text("Pick alarm time") },
-            text = { TimePicker(state = timeState) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    TimePicker(state = timeState)
+                    if (timePickerError != null) {
+                        Text(
+                            text = timePickerError.orEmpty(),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.error,
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     val zone = ZoneId.systemDefault()
                     val fallbackUtc = TimeFormatters.localDateUtcMidnightMillis(pickedTimeMillis)
                     val date = Instant.ofEpochMilli(pendingDateMillis ?: fallbackUtc)
-                        .atZone(ZoneId.of("UTC"))
+                        .atZone(ZoneOffset.UTC)
                         .toLocalDate()
                     val localTime = LocalTime.of(timeState.hour, timeState.minute)
                     val chosen = ZonedDateTime.of(date, localTime, zone).toInstant().toEpochMilli()
                     if (LocalTimeParser.isValidFutureTrigger(chosen)) {
                         pickedTimeMillis = chosen
                         timeError = null
+                        timePickerError = null
+                        showTimePicker = false
                     } else {
-                        timeError = "Please choose a future time."
+                        timePickerError = "Please choose a future time."
                     }
-                    showTimePicker = false
                 }) {
                     Text("Set Time")
                 }
@@ -423,6 +522,6 @@ private fun QuickTimeChip(label: String, onClick: () -> Unit) {
         selected = false,
         onClick = onClick,
         label = { Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
-        modifier = Modifier.height(42.dp),
+        modifier = Modifier.heightIn(min = 48.dp),
     )
 }

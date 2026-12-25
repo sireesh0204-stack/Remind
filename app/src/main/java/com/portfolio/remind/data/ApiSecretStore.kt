@@ -56,8 +56,7 @@ class ApiSecretStore(context: Context) : SecretBackend {
         return runCatching {
             val trimmed = value.trim()
             if (trimmed.isEmpty()) {
-                prefs.edit().remove(name).apply()
-                return@runCatching true
+                return@runCatching prefs.edit().remove(name).commit()
             }
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
@@ -67,15 +66,13 @@ class ApiSecretStore(context: Context) : SecretBackend {
             val encoded = Base64.encodeToString(iv, Base64.NO_WRAP) +
                 ":" +
                 Base64.encodeToString(ciphertext, Base64.NO_WRAP)
-            prefs.edit().putString(name, encoded).apply()
-            true
+            prefs.edit().putString(name, encoded).commit()
         }.getOrDefault(false)
     }
 
     fun clearSecret(name: String): Boolean {
         return runCatching {
-            prefs.edit().remove(name).apply()
-            true
+            prefs.edit().remove(name).commit()
         }.getOrDefault(false)
     }
 

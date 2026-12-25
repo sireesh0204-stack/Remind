@@ -285,7 +285,8 @@ object CloudVoicePipeline {
             DataOutputStream(BufferedOutputStream(conn.outputStream)).use { out ->
                 out.writeBytes("--$boundary\r\n")
                 out.writeBytes("Content-Disposition: form-data; name=\"model\"\r\n\r\n")
-                out.writeBytes("${modelId.trim()}\r\n")
+                out.write(modelId.trim().toByteArray(Charsets.UTF_8))
+                out.writeBytes("\r\n")
 
                 out.writeBytes("--$boundary\r\n")
                 out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")

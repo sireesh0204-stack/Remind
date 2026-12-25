@@ -54,13 +54,16 @@ object LocalTimeParser {
         RegexOption.IGNORE_CASE,
     )
 
+    private const val QUANTITY_UNIT_PATTERN =
+        "tablets?|pills?|capsules?|drops?|mg|ml|mins?|minutes?|hrs?|hours?|days?|weeks?|times?|items?|cups?|liters?|kg|g|l|rupees?|rs"
+
     private val TIME_PERIOD_FIRST_REGEX = Regex(
-        """\b(morning|afternoon|evening|night|tonight)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(?:ki|baje)?\b""",
+        """\b(morning|afternoon|evening|night|tonight)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?(?!(?:\d|:\d))(?:\s*(?:ki|baje)\b)?(?!\s*(?:(?:a\.?m\.?|p\.?m\.?)(?![a-z])|(?:$QUANTITY_UNIT_PATTERN)\b))""",
         RegexOption.IGNORE_CASE,
     )
 
     private val TIME_AT_BARE_HOUR_REGEX = Regex(
-        """\b(?:at|by)\s+(\d{1,2})\b(?!\s*(?:minutes?|mins?|min|hours?|hrs?|hr|days?|items?|kg|g|l|ml|rupees?|rs)\b)""",
+        """\b(?:at|by)\s+(\d{1,2})\b(?!\s*(?:$QUANTITY_UNIT_PATTERN)\b)""",
         RegexOption.IGNORE_CASE,
     )
 
