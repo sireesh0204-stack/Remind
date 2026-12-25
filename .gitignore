@@ -3,6 +3,7 @@ harness/
 
 # Build artifacts & caches
 build/
+app/build/
 .gradle/
 out/
 node_modules/
@@ -10,9 +11,15 @@ dist/
 .DS_Store
 Thumbs.db
 *.log
+*.iml
+.idea/
+local.properties
 
 # Local-only material
+.local/
 backup/
 shots/
 *.apk
 *.idsig
+*.jks
+*.keystore

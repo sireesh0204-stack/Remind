@@ -8,7 +8,9 @@ Use this shortlist instead of scanning the entire skill collection. Read a selec
 
 | Task in this project | Preferred skill or none | Exact SKILL.md path or current-host skill name | When to use it |
 | --- | --- | --- | --- |
-| [actual recurring task] | [candidate or none] | [verified path/name] | [specific condition] |
+| Stitch project preview / entry | `stitch-plugin` | `C:\Users\siree\.gemini\config\plugins\stitch\skills\stitch-plugin\SKILL.md` | Viewing or routing Stitch design work |
+| Explore / iterate screen layouts | `explore-designs` | `C:\Users\siree\.gemini\config\plugins\stitch\skills\explore-designs\SKILL.md` | Designing new screens or layout variants in Stitch |
+| Android SDK / device / layout checks | `android-cli` | `C:\Users\siree\.gemini\config\plugins\android-cli-plugin\skills\SKILL.md` | Managing Android SDK, AVDs, or inspecting device screens |
 
 Starter candidates for the shared 5-stage UI pipeline, only if they match the stack and are registered in the current host: Stage 1 tokens `uiux-design-system` or `ui-ux-pro-max`; Stage 3 motion `animate`, `choreograph`, `animation-performance`; Stage 4 build and polish `impeccable`, `emil-design-eng`, `design-taste-frontend`; phone ergonomics `frontend-a11y`, `mobile-native`. Remove every row that does not apply.
 

@@ -12,13 +12,16 @@
 
 ## What this is
 
-*(one paragraph: the problem, and what makes this build interesting)*
+Remind is a native Android voice-reminder assistant tailored for Samsung Galaxy S24. Hold the side power button (as Default Digital Assistant), speak a reminder, and Remind transcribes and rewrites it into a short clear sentence with an extracted exact alarm time. If no time is spoken, it saves the note immediately with a red exclamation mark so it is never lost and offers 1-tap quick times. It supports BYOK cloud Transcriber and Rewrite APIs (OpenAI/Groq or Gemini) with automatic fallback to on-device live streaming speech recognition, a deterministic offline rephraser/time parser, and Android offline TTS confirmations. Scheduled alarms use `AlarmManager.setAlarmClock`, full-screen lock-screen presentation, selectable ringtones, Snooze, and optional silent/vibrate bypass. Note: alarms use credential-encrypted storage (not Direct Boot), so after a phone reboot they reschedule upon first unlock.
 
 ## Build / test / run
 
-`powershell
-# fill these in
-`
+```powershell
+.\gradlew.bat testDebugUnitTest
+.\gradlew.bat assembleDebug
+# Device install (requires explicit approval per DEPLOYER.md):
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+```
 
 ## Resume from another session
 

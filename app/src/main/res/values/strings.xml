@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Remind</string>
+    <string name="assist_service_label">Remind Voice Assistant</string>
+    <string name="tile_label">Speak Reminder</string>
+    <string name="widget_label">Remind Voice</string>
+    <string name="widget_description">Tap to speak a reminder immediately</string>
+    <string name="alarm_channel_name">Reminder Alarms</string>
+    <string name="alarm_channel_desc">Ringing alarm alerts for scheduled reminders</string>
+</resources>
