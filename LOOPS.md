@@ -7,3 +7,4 @@
 | `e3dae51` | 5s idle auto-save, fast Done, API 35 QA hardening (`82/82` tests) | `gate: pass` \| `review: done` (Opus 5.5 APPROVE) |
 | `2abc434` | Recurring reminders (DB v2), 3-way notes, side-button release, branded icon (`120/120` + `3/3` API 35) | `gate: pass` \| `review: done` (Opus 5.5 APPROVE) |
 | `cd07f04` | Two-stage auto-save (5s pre-speech, 1.8s post-speech), remove Done in live mode (`122/122` tests) | `gate: pass` \| `review: not required` |
+| `56e6a8d` | Tune post-speech auto-save pause to 3.0s (`122/122` tests) | `gate: pass` \| `review: not required` |
