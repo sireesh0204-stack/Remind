@@ -70,7 +70,7 @@ class VoiceIdleTracker(
 
     companion object {
         const val DEFAULT_INITIAL_IDLE_TIMEOUT_MS = 5_000L
-        const val DEFAULT_POST_SPEECH_IDLE_TIMEOUT_MS = 1_800L
+        const val DEFAULT_POST_SPEECH_IDLE_TIMEOUT_MS = 3_000L
         const val DEFAULT_SPEECH_RMS_THRESHOLD = 0.22f
         const val DEFAULT_MIN_RMS_FRAMES_FOR_SPEECH = 2
     }

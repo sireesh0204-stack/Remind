@@ -9,11 +9,8 @@ class VoiceIdleTrackerTest {
 
     @Test
     fun expiresAfterFiveSecondsOfSilenceFromStart() {
-        val tracker = VoiceIdleTracker(
-            initialIdleTimeoutMs = 5_000L,
-            postSpeechIdleTimeoutMs = 1_800L,
-            speechRmsThreshold = 0.22f,
-        )
+        assertEquals(3_000L, VoiceIdleTracker.DEFAULT_POST_SPEECH_IDLE_TIMEOUT_MS)
+        val tracker = VoiceIdleTracker()
         tracker.reset(1_000L)
 
         assertEquals(5_000L, tracker.activeTimeoutMs())
@@ -24,34 +21,26 @@ class VoiceIdleTrackerTest {
     }
 
     @Test
-    fun switchesToFastPostSpeechTimeoutAfterTranscriptAndIgnoresDuplicates() {
-        val tracker = VoiceIdleTracker(
-            initialIdleTimeoutMs = 5_000L,
-            postSpeechIdleTimeoutMs = 1_800L,
-            speechRmsThreshold = 0.22f,
-        )
+    fun switchesToPostSpeechTimeoutAfterTranscriptAndIgnoresDuplicates() {
+        val tracker = VoiceIdleTracker()
         tracker.reset(0L)
 
         assertTrue(tracker.onTranscript("Call mom", 2_000L))
-        assertEquals(1_800L, tracker.activeTimeoutMs())
-        assertEquals(1_800L, tracker.remainingMs(2_000L))
+        assertEquals(3_000L, tracker.activeTimeoutMs())
+        assertEquals(3_000L, tracker.remainingMs(2_000L))
 
         assertFalse(tracker.onTranscript("  Call mom  ", 3_000L))
-        assertEquals(800L, tracker.remainingMs(3_000L))
+        assertEquals(2_000L, tracker.remainingMs(3_000L))
 
         assertTrue(tracker.onTranscript("Call mom at 6 pm", 3_500L))
-        assertEquals(1_800L, tracker.remainingMs(3_500L))
-        assertFalse(tracker.isIdleExpired(5_299L))
-        assertTrue(tracker.isIdleExpired(5_300L))
+        assertEquals(3_000L, tracker.remainingMs(3_500L))
+        assertFalse(tracker.isIdleExpired(6_499L))
+        assertTrue(tracker.isIdleExpired(6_500L))
     }
 
     @Test
     fun streamingModeIgnoresAmbientRmsAfterTranscript() {
-        val tracker = VoiceIdleTracker(
-            initialIdleTimeoutMs = 5_000L,
-            postSpeechIdleTimeoutMs = 1_800L,
-            speechRmsThreshold = 0.22f,
-        )
+        val tracker = VoiceIdleTracker()
         tracker.reset(0L)
 
         // Before any transcript arrives, loud speech RMS refreshes the 5s pre-speech timer without shortening it.
@@ -59,22 +48,18 @@ class VoiceIdleTrackerTest {
         assertEquals(5_000L, tracker.activeTimeoutMs())
         assertEquals(5_000L, tracker.remainingMs(1_500L))
 
-        // Once transcript is present, streaming mode ignores RMS so fan/TV noise does not stall the 1.8s save.
+        // Once transcript is present, streaming mode ignores RMS so fan/TV noise does not stall the 3.0s save.
         assertTrue(tracker.onTranscript("Buy milk", 2_000L))
-        assertEquals(1_800L, tracker.activeTimeoutMs())
+        assertEquals(3_000L, tracker.activeTimeoutMs())
         assertFalse(tracker.onRms(0.65f, 3_000L, useRmsWhenTranscriptPresent = false))
-        assertEquals(800L, tracker.remainingMs(3_000L))
-        assertTrue(tracker.isIdleExpired(3_800L))
+        assertEquals(2_000L, tracker.remainingMs(3_000L))
+        assertFalse(tracker.isIdleExpired(4_999L))
+        assertTrue(tracker.isIdleExpired(5_000L))
     }
 
     @Test
     fun cloudWavModeRequiresSustainedSpeechBeforeShorteningTimeout() {
-        val tracker = VoiceIdleTracker(
-            initialIdleTimeoutMs = 5_000L,
-            postSpeechIdleTimeoutMs = 1_800L,
-            speechRmsThreshold = 0.22f,
-            minRmsFramesForSpeech = 2,
-        )
+        val tracker = VoiceIdleTracker()
         tracker.reset(0L)
 
         // Single brief RMS spike keeps the 5s timeout.
@@ -87,28 +72,24 @@ class VoiceIdleTrackerTest {
         assertTrue(tracker.onRms(0.45f, 1_500L, useRmsWhenTranscriptPresent = true))
         assertEquals(5_000L, tracker.activeTimeoutMs())
 
-        // Second consecutive voice frame switches to 1.8s post-speech timeout.
+        // Second consecutive voice frame switches to 3.0s post-speech timeout.
         assertTrue(tracker.onRms(0.50f, 1_600L, useRmsWhenTranscriptPresent = true))
-        assertEquals(1_800L, tracker.activeTimeoutMs())
-        assertEquals(1_800L, tracker.remainingMs(1_600L))
+        assertEquals(3_000L, tracker.activeTimeoutMs())
+        assertEquals(3_000L, tracker.remainingMs(1_600L))
 
-        // Continued speech refreshes the 1.8s window; silence after it expires cleanly at +1.8s.
+        // Continued speech refreshes the 3.0s window; silence after it expires cleanly at +3.0s.
         assertTrue(tracker.onRms(0.35f, 2_200L, useRmsWhenTranscriptPresent = true))
-        assertEquals(1_800L, tracker.remainingMs(2_200L))
-        assertFalse(tracker.isIdleExpired(3_999L))
-        assertTrue(tracker.isIdleExpired(4_000L))
+        assertEquals(3_000L, tracker.remainingMs(2_200L))
+        assertFalse(tracker.isIdleExpired(5_199L))
+        assertTrue(tracker.isIdleExpired(5_200L))
     }
 
     @Test
     fun resetRestoresFiveSecondPreSpeechTimeout() {
-        val tracker = VoiceIdleTracker(
-            initialIdleTimeoutMs = 5_000L,
-            postSpeechIdleTimeoutMs = 1_800L,
-            speechRmsThreshold = 0.22f,
-        )
+        val tracker = VoiceIdleTracker()
         tracker.reset(0L)
         assertTrue(tracker.onTranscript("Drink water", 1_000L))
-        assertEquals(1_800L, tracker.activeTimeoutMs())
+        assertEquals(3_000L, tracker.activeTimeoutMs())
 
         tracker.reset(2_000L)
         assertEquals(5_000L, tracker.activeTimeoutMs())
@@ -117,11 +98,7 @@ class VoiceIdleTrackerTest {
 
     @Test
     fun ignoresSubThresholdAmbientNoise() {
-        val tracker = VoiceIdleTracker(
-            initialIdleTimeoutMs = 5_000L,
-            postSpeechIdleTimeoutMs = 1_800L,
-            speechRmsThreshold = 0.22f,
-        )
+        val tracker = VoiceIdleTracker()
         tracker.reset(0L)
 
         assertFalse(tracker.onRms(0.10f, 3_000L, useRmsWhenTranscriptPresent = true))
