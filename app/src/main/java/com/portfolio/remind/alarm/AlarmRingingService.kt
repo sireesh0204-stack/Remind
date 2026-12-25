@@ -74,6 +74,8 @@ class AlarmRingingService : Service() {
             ACTION_STOP -> {
                 if (reminderId <= 0L || activeReminderId == reminderId) {
                     shutdownAlarm()
+                } else if (activeReminderId <= 0L) {
+                    stopSelf()
                 }
                 return START_NOT_STICKY
             }
@@ -307,8 +309,15 @@ class AlarmRingingService : Service() {
     private fun handleDismiss(reminderId: Long) {
         val app = application as RemindApplication
         if (reminderId > 0) {
-            app.alarmScheduler.cancel(reminderId)
-            app.reminderRepository.markCompleted(reminderId)
+            val updated = app.reminderRepository.completeOrAdvance(reminderId, onlyIfDue = true)
+            if (updated != null &&
+                (updated.status == ReminderStatus.SCHEDULED || updated.status == ReminderStatus.SNOOZED) &&
+                updated.triggerAtMillis != null
+            ) {
+                app.alarmScheduler.schedule(updated)
+            } else {
+                app.alarmScheduler.cancel(reminderId)
+            }
         }
         shutdownAlarm()
     }

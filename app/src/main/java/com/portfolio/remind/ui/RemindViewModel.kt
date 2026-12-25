@@ -7,6 +7,9 @@ import androidx.lifecycle.viewModelScope
 import com.portfolio.remind.RemindApplication
 import com.portfolio.remind.alarm.AlarmRingingService
 import com.portfolio.remind.domain.LocalTimeParser
+import com.portfolio.remind.domain.RecurrenceCalculator
+import com.portfolio.remind.model.RecurrenceRule
+import java.time.ZoneId
 import com.portfolio.remind.domain.ModelDiscoveryService
 import com.portfolio.remind.model.ApiProviderProfile
 import com.portfolio.remind.model.AppSettings
@@ -27,6 +30,7 @@ enum class ReminderFilter(val label: String) {
     ALL("All"),
     MISSING_TIME("Missing Time"),
     UPCOMING("Upcoming"),
+    NOTES("Notes"),
 }
 
 data class RemindUiNavState(
@@ -176,26 +180,43 @@ class RemindViewModel(
         triggerAtMillis: Long?,
         ringtoneUri: String?,
         ringtoneTitle: String?,
+        isNote: Boolean = false,
+        recurrence: RecurrenceRule = RecurrenceRule.NONE,
     ) {
         val text = cleanText.trim()
         if (text.isEmpty()) return
-        val safeTrigger = if (LocalTimeParser.isValidFutureTrigger(triggerAtMillis)) triggerAtMillis else null
-        val status = if (safeTrigger != null) ReminderStatus.SCHEDULED else ReminderStatus.MISSING_TIME
+        val safeTrigger = if (!isNote && LocalTimeParser.isValidFutureTrigger(triggerAtMillis)) triggerAtMillis else null
+        val (finalTrigger, finalRecurrence) = when {
+            isNote -> null to RecurrenceRule.NONE
+            safeTrigger != null && recurrence.isRepeating ->
+                RecurrenceCalculator.alignFirstTrigger(
+                    rule = recurrence,
+                    desiredTriggerMillis = safeTrigger,
+                    nowMillis = System.currentTimeMillis(),
+                    zoneId = ZoneId.systemDefault(),
+                )
+            else -> safeTrigger to recurrence.sanitized()
+        }
+        val status = when {
+            isNote -> ReminderStatus.NOTE
+            finalTrigger != null -> ReminderStatus.SCHEDULED
+            else -> ReminderStatus.MISSING_TIME
+        }
 
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 if (existingId != null && existingId > 0) {
-                    val existing = reminderRepo.getById(existingId) ?: return@runCatching
-                    val updated = reminderRepo.update(
+                    val updated = reminderRepo.updateById(existingId) { existing ->
                         existing.copy(
                             cleanText = text,
                             status = status,
-                            triggerAtMillis = safeTrigger,
+                            triggerAtMillis = finalTrigger,
                             ringtoneUri = ringtoneUri,
                             ringtoneTitle = ringtoneTitle,
-                        ),
-                    )
-                    if (safeTrigger != null) {
+                            recurrence = finalRecurrence,
+                        )
+                    } ?: return@runCatching
+                    if (finalTrigger != null) {
                         scheduler.schedule(updated)
                     } else {
                         scheduler.cancel(updated.id)
@@ -206,13 +227,14 @@ class RemindViewModel(
                             rawTranscript = text,
                             cleanText = text,
                             status = status,
-                            triggerAtMillis = safeTrigger,
+                            triggerAtMillis = finalTrigger,
                             ringtoneUri = ringtoneUri,
                             ringtoneTitle = ringtoneTitle,
                             captureSource = CaptureSource.MANUAL,
+                            recurrence = finalRecurrence,
                         ),
                     )
-                    if (safeTrigger != null) {
+                    if (finalTrigger != null) {
                         scheduler.schedule(inserted)
                     }
                 }
@@ -241,7 +263,18 @@ class RemindViewModel(
                 } else {
                     dismissIfActive(item.id)
                     scheduler.cancel(item.id)
-                    reminderRepo.markCompleted(item.id)
+                    if (item.recurrence.isRepeating) {
+                        val updated = reminderRepo.completeOrAdvance(item.id)
+                        if (updated != null &&
+                            updated.status == ReminderStatus.SCHEDULED &&
+                            updated.triggerAtMillis != null
+                        ) {
+                            scheduler.schedule(updated)
+                            _uiNotice.value = "Next: ${TimeFormatters.formatAlarmBadge(updated.triggerAtMillis)}"
+                        }
+                    } else {
+                        reminderRepo.markCompleted(item.id)
+                    }
                 }
                 Unit
             }.onFailure {
@@ -266,7 +299,7 @@ class RemindViewModel(
         if (AlarmRingingService.activeAlarmId.value == id) {
             runCatching {
                 app.startService(
-                    AlarmRingingService.createActionIntent(app, AlarmRingingService.ACTION_DISMISS, id),
+                    AlarmRingingService.createActionIntent(app, AlarmRingingService.ACTION_STOP, id),
                 )
             }
         }

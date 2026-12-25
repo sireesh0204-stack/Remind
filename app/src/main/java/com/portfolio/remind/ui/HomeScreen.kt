@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -38,10 +40,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PriorityHigh
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,6 +75,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.portfolio.remind.domain.RecurrenceCalculator
 import com.portfolio.remind.model.ReminderItem
 import com.portfolio.remind.model.ReminderStatus
 import com.portfolio.remind.ui.theme.RemindMotion
@@ -110,6 +115,9 @@ fun HomeScreen(
     }
     val upcomingItems = remember(reminders) {
         reminders.filter { it.status == ReminderStatus.SCHEDULED || it.status == ReminderStatus.SNOOZED }
+    }
+    val noteItems = remember(reminders) {
+        reminders.filter { it.status == ReminderStatus.NOTE }
     }
     val completedItems = remember(reminders) {
         reminders.filter { it.status == ReminderStatus.COMPLETED }
@@ -301,6 +309,7 @@ fun HomeScreen(
             ) {
                 val showMissing = filter == ReminderFilter.ALL || filter == ReminderFilter.MISSING_TIME
                 val showUpcoming = filter == ReminderFilter.ALL || filter == ReminderFilter.UPCOMING
+                val showNotes = filter == ReminderFilter.ALL || filter == ReminderFilter.NOTES
                 val showCompleted = filter == ReminderFilter.ALL
 
                 if (showMissing && missingItems.isNotEmpty()) {
@@ -333,6 +342,19 @@ fun HomeScreen(
                     }
                 }
 
+                if (showNotes && noteItems.isNotEmpty()) {
+                    item(key = "hdr_notes") {
+                        SectionLabel("NOTES", colors.primary)
+                    }
+                    items(noteItems, key = { "n_${it.id}" }) { item ->
+                        NoteCard(
+                            item = item,
+                            onClick = { onEditReminder(item) },
+                            onDelete = { onDeleteReminder(item) },
+                        )
+                    }
+                }
+
                 if (showCompleted && completedItems.isNotEmpty()) {
                     item(key = "hdr_completed") {
                         SectionLabel("COMPLETED", colors.onSurfaceVariant)
@@ -348,6 +370,7 @@ fun HomeScreen(
 
                 val isEmptyView = (!showMissing || missingItems.isEmpty()) &&
                     (!showUpcoming || upcomingItems.isEmpty()) &&
+                    (!showNotes || noteItems.isEmpty()) &&
                     (!showCompleted || completedItems.isEmpty())
                 if (isEmptyView) {
                     item(key = "empty_state") {
@@ -365,6 +388,7 @@ fun HomeScreen(
                                     text = when (filter) {
                                         ReminderFilter.MISSING_TIME -> "No missing-time notes"
                                         ReminderFilter.UPCOMING -> "No scheduled reminders"
+                                        ReminderFilter.NOTES -> "No notes yet"
                                         ReminderFilter.ALL -> "No reminders yet"
                                     },
                                     fontSize = 16.sp,
@@ -711,8 +735,13 @@ private fun MissingTimeCard(
                     fontWeight = FontWeight.SemiBold,
                     color = colors.onErrorContainer,
                 )
+                val missingRepeat = RecurrenceCalculator.shortBadge(item.recurrence)
                 Text(
-                    text = "Time missing - tap to set",
+                    text = if (missingRepeat.isNotEmpty()) {
+                        "Time missing - tap to set \u00B7 $missingRepeat"
+                    } else {
+                        "Time missing - tap to set"
+                    },
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     color = colors.error,
@@ -732,6 +761,7 @@ private fun MissingTimeCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ScheduledReminderCard(
     item: ReminderItem,
@@ -740,6 +770,7 @@ private fun ScheduledReminderCard(
     onToggleComplete: () -> Unit,
 ) {
     val colors = remindColors()
+    val repeatLabel = RecurrenceCalculator.shortBadge(item.recurrence)
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -762,7 +793,11 @@ private fun ScheduledReminderCard(
             ) {
                 Icon(
                     imageVector = Icons.Rounded.RadioButtonUnchecked,
-                    contentDescription = "Mark done",
+                    contentDescription = if (item.recurrence.isRepeating) {
+                        "Complete occurrence and schedule next"
+                    } else {
+                        "Mark done"
+                    },
                     tint = colors.primary,
                 )
             }
@@ -776,9 +811,9 @@ private fun ScheduledReminderCard(
                     fontWeight = FontWeight.SemiBold,
                     color = colors.onSurface,
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     if (item.triggerAtMillis != null) {
                         Surface(
@@ -809,6 +844,32 @@ private fun ScheduledReminderCard(
                             }
                         }
                     }
+                    if (repeatLabel.isNotEmpty()) {
+                        Surface(
+                            color = colors.surfaceLow,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Repeat,
+                                    contentDescription = null,
+                                    tint = colors.primary,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = repeatLabel,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.onSurface,
+                                )
+                            }
+                        }
+                    }
                     if (item.status == ReminderStatus.SNOOZED) {
                         Text(
                             text = "Snoozed",
@@ -818,6 +879,74 @@ private fun ScheduledReminderCard(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NoteCard(
+    item: ReminderItem,
+    onClick: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val colors = remindColors()
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClickLabel = "Edit note", onClick = onClick),
+        color = colors.surfaceCard,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(colors.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Description,
+                    contentDescription = null,
+                    tint = colors.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = item.cleanText,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurface,
+                )
+                Text(
+                    text = "Note \u00B7 tap to edit or add alarm",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DeleteOutline,
+                    contentDescription = "Delete note",
+                    tint = colors.onSurfaceVariant,
+                )
             }
         }
     }

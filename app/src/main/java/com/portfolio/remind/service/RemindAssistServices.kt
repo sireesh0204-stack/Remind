@@ -16,7 +16,7 @@ import com.portfolio.remind.ui.VoiceOverlayActivity
 
 class RemindAssistService : VoiceInteractionService() {
     override fun onLaunchVoiceAssistFromKeyguard() {
-        val launch = VoiceOverlayActivity.createLaunchIntent(this)
+        val launch = VoiceOverlayActivity.createLaunchIntent(this, fromAssistButton = true)
         runCatching { startActivity(launch) }
     }
 }
@@ -42,7 +42,7 @@ private class RemindAssistSession(
 
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
-        val launch = VoiceOverlayActivity.createLaunchIntent(serviceContext)
+        val launch = VoiceOverlayActivity.createLaunchIntent(serviceContext, fromAssistButton = true)
         try {
             startAssistantActivity(launch)
         } catch (_: Throwable) {

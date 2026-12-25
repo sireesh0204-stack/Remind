@@ -1,11 +1,15 @@
 package com.portfolio.remind.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,11 +23,14 @@ import com.portfolio.remind.RemindApplication
 import com.portfolio.remind.domain.CaptureStrategy
 import com.portfolio.remind.domain.CloudVoicePipeline
 import com.portfolio.remind.domain.LocalTimeParser
+import com.portfolio.remind.domain.RecurrenceCalculator
 import com.portfolio.remind.domain.VoiceCaptureOrchestrator
 import com.portfolio.remind.model.CaptureSource
 import com.portfolio.remind.model.ParsedReminderResult
+import com.portfolio.remind.model.RecurrenceRule
 import com.portfolio.remind.model.ReminderItem
 import com.portfolio.remind.model.ReminderStatus
+import java.time.ZoneId
 import com.portfolio.remind.ui.theme.RemindTheme
 import com.portfolio.remind.voice.GeminiLiveTranscribeEngine
 import com.portfolio.remind.voice.LocalVoiceSpeaker
@@ -41,6 +48,9 @@ import java.util.concurrent.atomic.AtomicInteger
 class VoiceOverlayActivity : ComponentActivity() {
 
     private var uiState by mutableStateOf<VoiceOverlayState>(VoiceOverlayState.RequestingPermission)
+    private var launchedFromAssist by mutableStateOf(false)
+    @Volatile
+    private var replacedDraftId: Long? = null
     private var streamingRecognizer: OnDeviceStreamingRecognizer? = null
     private var wavRecorder: WavAudioRecorder? = null
     private var liveEngine: GeminiLiveTranscribeEngine? = null
@@ -57,6 +67,7 @@ class VoiceOverlayActivity : ComponentActivity() {
     private val idleTracker = VoiceIdleTracker()
     private var idleAutoSaveJob: Job? = null
     private var offlineStopFallbackJob: Job? = null
+    private var captureStartedAtMs: Long = 0L
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -72,6 +83,7 @@ class VoiceOverlayActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setShowWhenLocked(true)
         setTurnScreenOn(true)
+        launchedFromAssist = intent.getBooleanExtra(EXTRA_FROM_ASSIST_BUTTON, false)
 
         val app = application as RemindApplication
 
@@ -79,13 +91,26 @@ class VoiceOverlayActivity : ComponentActivity() {
             RemindTheme(themeMode = app.settingsRepository.current.themeMode) {
                 VoiceOverlayScreen(
                     state = uiState,
+                    launchedFromAssist = launchedFromAssist,
                     onStopAndSave = { stopCaptureAndProcess() },
-                    onRetry = { ensurePermissionAndStart() },
+                    onRetry = {
+                        val pendingDraftId = (uiState as? VoiceOverlayState.MissingTime)?.reminderId
+                        if (pendingDraftId != null) {
+                            replacedDraftId = pendingDraftId
+                        }
+                        ensurePermissionAndStart()
+                    },
                     onQuickAssignTime = { reminderId, triggerMillis ->
                         assignQuickTime(reminderId, triggerMillis)
                     },
                     onPickCustomTime = { reminderId ->
                         openMainForEdit(reminderId)
+                    },
+                    onSaveAsNote = { reminderId ->
+                        saveDraftAsNote(reminderId)
+                    },
+                    onDiscardDraft = { reminderId ->
+                        discardDraft(reminderId)
                     },
                     onClose = { finish() },
                 )
@@ -97,7 +122,10 @@ class VoiceOverlayActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         if (isProcessing) return
+        launchedFromAssist = intent.getBooleanExtra(EXTRA_FROM_ASSIST_BUTTON, false)
+        replacedDraftId = null
         ensurePermissionAndStart()
     }
 
@@ -170,6 +198,7 @@ class VoiceOverlayActivity : ComponentActivity() {
         activeMode = VoiceCaptureOrchestrator.decideCaptureSource(activeStrategy, settings, rewriteKey, online)
         val label = VoiceCaptureOrchestrator.strategyLabel(activeStrategy, settings.activeVoiceModelId)
         latestPartial = ""
+        captureStartedAtMs = SystemClock.elapsedRealtime()
 
         when (activeStrategy) {
             CaptureStrategy.GEMINI_LIVE_WS -> {
@@ -617,6 +646,14 @@ class VoiceOverlayActivity : ComponentActivity() {
                 source = sourceOverride ?: activeMode,
             )
             val saved = saveParsedReminder(app, draft, result)
+            val obsoleteDraftId = replacedDraftId
+            replacedDraftId = null
+            if (obsoleteDraftId != null && obsoleteDraftId != saved.id) {
+                runCatching {
+                    app.alarmScheduler.cancel(obsoleteDraftId)
+                    app.reminderRepository.delete(obsoleteDraftId)
+                }
+            }
             withContext(Dispatchers.Main) {
                 if (sessionId == sessionCounter.get()) {
                     isProcessing = false
@@ -643,6 +680,39 @@ class VoiceOverlayActivity : ComponentActivity() {
         }
     }
 
+    @SuppressLint("RestrictedApi")
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
+            Log.d("RemindOverlayKey", "action=${event.action} keyCode=${event.keyCode}")
+        }
+        val isListeningNow = !isProcessing && !isFinalizingOffline &&
+            (liveEngine != null || wavRecorder != null || streamingRecognizer != null)
+        if (isListeningNow && event.action == KeyEvent.ACTION_UP && isReleaseToSaveKey(event)) {
+            val heldEnough = latestPartial.isNotBlank() ||
+                (SystemClock.elapsedRealtime() - captureStartedAtMs >= MIN_RELEASE_AFTER_START_MS)
+            if (heldEnough) {
+                stopCaptureAndProcess(fromIdleTimeout = false)
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun isReleaseToSaveKey(event: KeyEvent): Boolean = when (event.keyCode) {
+        KeyEvent.KEYCODE_POWER,
+        KeyEvent.KEYCODE_ASSIST,
+        KeyEvent.KEYCODE_VOICE_ASSIST,
+        KeyEvent.KEYCODE_HEADSETHOOK,
+        KEYCODE_SAMSUNG_BIXBY,
+        KEYCODE_SAMSUNG_SIDE_ALT,
+        -> true
+        KeyEvent.KEYCODE_VOLUME_UP,
+        KeyEvent.KEYCODE_VOLUME_DOWN,
+        -> launchedFromAssist && (event.eventTime - event.downTime) >= MIN_VOLUME_HOLD_MS
+        else -> false
+    }
+
     private fun saveParsedReminder(
         app: RemindApplication,
         draft: ReminderItem?,
@@ -650,14 +720,21 @@ class VoiceOverlayActivity : ComponentActivity() {
     ): ReminderItem {
         val settings = app.settingsRepository.current
         val trigger = result.triggerAtMillis
-        val hasValidFutureTime = result.hasTime && LocalTimeParser.isValidFutureTrigger(trigger)
+        val hasValidFutureTime = !result.isNote && result.hasTime && LocalTimeParser.isValidFutureTrigger(trigger)
+        val status = when {
+            result.isNote -> ReminderStatus.NOTE
+            hasValidFutureTime -> ReminderStatus.SCHEDULED
+            else -> ReminderStatus.MISSING_TIME
+        }
+        val safeTrigger = if (hasValidFutureTime) trigger else null
         val saved = if (draft != null) {
             app.reminderRepository.update(
                 draft.copy(
                     cleanText = result.cleanText,
-                    status = if (hasValidFutureTime) ReminderStatus.SCHEDULED else ReminderStatus.MISSING_TIME,
-                    triggerAtMillis = if (hasValidFutureTime) trigger else null,
+                    status = status,
+                    triggerAtMillis = safeTrigger,
                     captureSource = result.captureSource,
+                    recurrence = if (result.isNote) RecurrenceRule.NONE else result.recurrence,
                 ),
             )
         } else {
@@ -665,16 +742,19 @@ class VoiceOverlayActivity : ComponentActivity() {
                 ReminderItem(
                     rawTranscript = result.rawTranscript,
                     cleanText = result.cleanText,
-                    status = if (hasValidFutureTime) ReminderStatus.SCHEDULED else ReminderStatus.MISSING_TIME,
-                    triggerAtMillis = if (hasValidFutureTime) trigger else null,
+                    status = status,
+                    triggerAtMillis = safeTrigger,
                     ringtoneUri = settings.defaultRingtoneUri,
                     ringtoneTitle = settings.defaultRingtoneTitle,
                     captureSource = result.captureSource,
+                    recurrence = if (result.isNote) RecurrenceRule.NONE else result.recurrence,
                 ),
             )
         }
         if (hasValidFutureTime && trigger != null && saved.id > 0L) {
             runCatching { app.alarmScheduler.schedule(saved) }
+        } else if (result.isNote && saved.id > 0L) {
+            runCatching { app.alarmScheduler.cancel(saved.id) }
         }
         return saved
     }
@@ -688,50 +768,140 @@ class VoiceOverlayActivity : ComponentActivity() {
         if (sessionId != sessionCounter.get() || isFinishing || isDestroyed) return
         val settings = app.settingsRepository.current
         val trigger = saved.triggerAtMillis
-        if (saved.status == ReminderStatus.SCHEDULED && trigger != null) {
-            uiState = VoiceOverlayState.Confirmed(
-                cleanText = saved.cleanText,
-                triggerAtMillis = trigger,
-                note = fallbackNote,
-            )
-            if (settings.speakConfirmations) {
-                val speaker = getOrCreateSpeaker()
-                var closed = false
-                val finishSafely = {
-                    runOnUiThread {
-                        if (!closed && sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
-                            closed = true
-                            finish()
+        when {
+            saved.status == ReminderStatus.NOTE -> {
+                uiState = VoiceOverlayState.NoteConfirmed(
+                    cleanText = saved.cleanText,
+                    note = fallbackNote,
+                )
+                if (settings.speakConfirmations) {
+                    val speaker = getOrCreateSpeaker()
+                    var closed = false
+                    val finishSafely = {
+                        runOnUiThread {
+                            if (!closed && sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
+                                closed = true
+                                finish()
+                            }
+                        }
+                    }
+                    speaker.speak("Note saved") { finishSafely() }
+                    lifecycleScope.launch {
+                        delay(3_000L)
+                        finishSafely()
+                    }
+                } else {
+                    lifecycleScope.launch {
+                        delay(1_400L)
+                        if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) finish()
+                    }
+                }
+            }
+            saved.status == ReminderStatus.SCHEDULED && trigger != null -> {
+                val badge = RecurrenceCalculator.shortBadge(saved.recurrence).ifBlank { null }
+                uiState = VoiceOverlayState.Confirmed(
+                    cleanText = saved.cleanText,
+                    triggerAtMillis = trigger,
+                    note = fallbackNote,
+                    recurrenceBadge = badge,
+                )
+                if (settings.speakConfirmations) {
+                    val speaker = getOrCreateSpeaker()
+                    var closed = false
+                    val finishSafely = {
+                        runOnUiThread {
+                            if (!closed && sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
+                                closed = true
+                                finish()
+                            }
+                        }
+                    }
+                    val spokenPrefix = if (badge != null) "$badge alarm set" else "Alarm set"
+                    speaker.speak("$spokenPrefix for ${TimeFormatters.formatAlarmBadge(trigger)}") {
+                        finishSafely()
+                    }
+                    lifecycleScope.launch {
+                        delay(4_500L)
+                        finishSafely()
+                    }
+                } else {
+                    lifecycleScope.launch {
+                        delay(1_600L)
+                        if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) finish()
+                    }
+                }
+            }
+            else -> {
+                val badge = RecurrenceCalculator.shortBadge(saved.recurrence).ifBlank { null }
+                uiState = VoiceOverlayState.MissingTime(
+                    reminderId = saved.id,
+                    cleanText = saved.cleanText,
+                    note = fallbackNote,
+                    recurrenceBadge = badge,
+                )
+                if (settings.speakConfirmations) {
+                    getOrCreateSpeaker().speak("Save as a note, or set a reminder time?")
+                }
+            }
+        }
+    }
+
+    private fun saveDraftAsNote(reminderId: Long) {
+        val sessionId = sessionCounter.get()
+        replacedDraftId = null
+        val app = application as RemindApplication
+        app.appScope.launch {
+            try {
+                runCatching { app.alarmScheduler.cancel(reminderId) }
+                val updated = app.reminderRepository.markAsNote(reminderId)
+                if (updated == null) {
+                    withContext(Dispatchers.Main) {
+                        if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
+                            uiState = VoiceOverlayState.Error("This item was already removed.")
+                        }
+                    }
+                    return@launch
+                }
+                withContext(Dispatchers.Main) {
+                    if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
+                        uiState = VoiceOverlayState.NoteConfirmed(cleanText = updated.cleanText)
+                        lifecycleScope.launch {
+                            delay(1_200L)
+                            if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) finish()
                         }
                     }
                 }
-                speaker.speak("Alarm set for ${TimeFormatters.formatAlarmBadge(trigger)}") {
-                    finishSafely()
-                }
-                lifecycleScope.launch {
-                    delay(4_500L)
-                    finishSafely()
-                }
-            } else {
-                lifecycleScope.launch {
-                    delay(1_600L)
-                    if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) finish()
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                withContext(Dispatchers.Main) {
+                    if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
+                        uiState = VoiceOverlayState.Error("Could not save as note. Please open Remind to edit.")
+                    }
                 }
             }
-        } else {
-            uiState = VoiceOverlayState.MissingTime(
-                reminderId = saved.id,
-                cleanText = saved.cleanText,
-                note = fallbackNote,
-            )
-            if (settings.speakConfirmations) {
-                getOrCreateSpeaker().speak("Saved. You missed the time.")
+        }
+    }
+
+    private fun discardDraft(reminderId: Long) {
+        val sessionId = sessionCounter.get()
+        replacedDraftId = null
+        val app = application as RemindApplication
+        app.appScope.launch {
+            runCatching {
+                app.alarmScheduler.cancel(reminderId)
+                app.reminderRepository.delete(reminderId)
+            }
+            withContext(Dispatchers.Main) {
+                if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
+                    finish()
+                }
             }
         }
     }
 
     private fun assignQuickTime(reminderId: Long, triggerMillis: Long) {
         val sessionId = sessionCounter.get()
+        replacedDraftId = null
         val app = application as RemindApplication
         app.appScope.launch {
             if (!LocalTimeParser.isValidFutureTrigger(triggerMillis)) {
@@ -743,17 +913,47 @@ class VoiceOverlayActivity : ComponentActivity() {
                 return@launch
             }
             try {
+                val existing = app.reminderRepository.getById(reminderId)
+                if (existing == null) {
+                    withContext(Dispatchers.Main) {
+                        if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
+                            uiState = VoiceOverlayState.Error("This item was already removed.")
+                        }
+                    }
+                    return@launch
+                }
+                val (alignedTrigger, anchoredRule) = if (existing.recurrence.isRepeating) {
+                    RecurrenceCalculator.alignFirstTrigger(
+                        rule = existing.recurrence,
+                        desiredTriggerMillis = triggerMillis,
+                        nowMillis = System.currentTimeMillis(),
+                        zoneId = ZoneId.systemDefault(),
+                    )
+                } else {
+                    triggerMillis to RecurrenceRule.NONE
+                }
                 val updated = app.reminderRepository.setAlarmTime(
                     id = reminderId,
-                    triggerAtMillis = triggerMillis,
+                    triggerAtMillis = alignedTrigger,
                     status = ReminderStatus.SCHEDULED,
-                ) ?: return@launch
+                    recurrence = anchoredRule,
+                )
+                if (updated == null) {
+                    withContext(Dispatchers.Main) {
+                        if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
+                            uiState = VoiceOverlayState.Error("This item was already removed.")
+                        }
+                    }
+                    return@launch
+                }
                 app.alarmScheduler.schedule(updated)
+                val badge = RecurrenceCalculator.shortBadge(updated.recurrence).ifBlank { null }
                 withContext(Dispatchers.Main) {
                     if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
                         uiState = VoiceOverlayState.Confirmed(
                             cleanText = updated.cleanText,
-                            triggerAtMillis = triggerMillis,
+                            triggerAtMillis = alignedTrigger,
+                            recurrenceBadge = badge,
                         )
                         lifecycleScope.launch {
                             delay(1_400L)
@@ -820,9 +1020,18 @@ class VoiceOverlayActivity : ComponentActivity() {
     }
 
     companion object {
-        fun createLaunchIntent(context: Context): Intent {
+        const val EXTRA_FROM_ASSIST_BUTTON = "extra_from_assist_button"
+        private const val MIN_RELEASE_AFTER_START_MS = 600L
+        private const val MIN_VOLUME_HOLD_MS = 350L
+        // Samsung One UI Bixby / Side key vendor keycode (SemKeyEvent).
+        private const val KEYCODE_SAMSUNG_BIXBY = 1082
+        // Legacy Samsung Side/Bixby vendor keycode on Galaxy devices.
+        private const val KEYCODE_SAMSUNG_SIDE_ALT = 1015
+
+        fun createLaunchIntent(context: Context, fromAssistButton: Boolean = false): Intent {
             return Intent(context, VoiceOverlayActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_FROM_ASSIST_BUTTON, fromAssistButton)
             }
         }
     }

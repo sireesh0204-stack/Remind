@@ -19,6 +19,7 @@ class WavAudioRecorder {
     private class ActiveCapture(val record: AudioRecord) {
         var releaseDeferred = false
         var released = false
+        var threadExited = false
     }
 
     private val recordLock = Any()
@@ -103,6 +104,7 @@ class WavAudioRecorder {
                 }
             } finally {
                 val shouldRelease = synchronized(recordLock) {
+                    capture.threadExited = true
                     if (capture.releaseDeferred && !capture.released) {
                         capture.released = true
                         true
@@ -171,11 +173,10 @@ class WavAudioRecorder {
             }
         }
         if (capture != null) {
-            val threadStillAlive = thread?.isAlive == true
             val shouldRelease = synchronized(recordLock) {
                 if (capture.released) {
                     false
-                } else if (threadStillAlive) {
+                } else if (thread != null && !capture.threadExited) {
                     capture.releaseDeferred = true
                     false
                 } else {

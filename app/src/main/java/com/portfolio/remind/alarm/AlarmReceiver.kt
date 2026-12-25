@@ -35,8 +35,15 @@ class AlarmReceiver : BroadcastReceiver() {
                                     app.alarmScheduler.schedule(updated)
                                 }
                             } else {
-                                app.alarmScheduler.cancel(reminderId)
-                                app.reminderRepository.markCompleted(reminderId)
+                                val updated = app.reminderRepository.completeOrAdvance(reminderId, onlyIfDue = true)
+                                if (updated != null &&
+                                    (updated.status == ReminderStatus.SCHEDULED || updated.status == ReminderStatus.SNOOZED) &&
+                                    updated.triggerAtMillis != null
+                                ) {
+                                    app.alarmScheduler.schedule(updated)
+                                } else {
+                                    app.alarmScheduler.cancel(reminderId)
+                                }
                             }
                             val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                             nm.cancel(AlarmRingingService.NOTIFICATION_ID)

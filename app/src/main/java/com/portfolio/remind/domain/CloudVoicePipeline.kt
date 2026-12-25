@@ -5,6 +5,8 @@ import com.portfolio.remind.model.ApiProviderProfile
 import com.portfolio.remind.model.ApiProviderType
 import com.portfolio.remind.model.CaptureSource
 import com.portfolio.remind.model.ParsedReminderResult
+import com.portfolio.remind.model.RecurrenceRule
+import com.portfolio.remind.model.RecurrenceType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -22,6 +24,7 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -166,12 +169,15 @@ object CloudVoicePipeline {
     internal fun buildRewritePrompt(rawTranscript: String, now: ZonedDateTime): String {
         val isoNow = now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm"))
         return """
-            Convert the spoken reminder note into one clear, short English sentence and extract the alarm time if mentioned.
+            Convert the spoken entry into one clear, short English sentence. Decide whether it is a plain note or a timed reminder.
             Current local date-time: $isoNow (${now.zone.id}, ${now.dayOfWeek}).
-            Spoken note: "$rawTranscript"
+            Spoken entry: "$rawTranscript"
             Return ONLY valid JSON with these exact keys:
-            {"clean_text":"<short clear reminder sentence without redundant time phrase>","has_time":<true or false>,"trigger_iso":<YYYY-MM-DDTHH:MM or null>}
-            If no date or time is mentioned in the spoken note, set has_time to false and trigger_iso to null.
+            {"clean_text":"<short clear sentence without redundant time, repeat, or 'this is a note' boilerplate>","is_note":<true or false>,"has_time":<true or false>,"trigger_iso":<YYYY-MM-DDTHH:MM or null>,"recurrence":{"type":"none|daily|every_n_days|weekly|monthly|yearly","interval":<int>=1>,"days_of_week":[<1=Mon..7=Sun>],"months_of_year":[<1=Jan..12=Dec>],"day_of_month":<1..31 or null>}}
+            Rules:
+            - Set is_note to true ONLY when the speaker explicitly says it is a note (e.g. "this is a note", "save as a note", "it is a note"). When is_note is true, set has_time to false, trigger_iso to null, and recurrence.type to "none".
+            - Use "every_n_days" with interval=2 for alternate/alternative/every other day. Use "weekly" with days_of_week for weekdays (1..5), weekends (6,7), or selective days. Use "monthly" with months_of_year for selective months (e.g. Jan, Apr, Jul, Oct). Use "yearly" for annual dates.
+            - Otherwise set is_note to false and recurrence.type to "none". If no date or time is mentioned, set has_time to false and trigger_iso to null.
         """.trimIndent()
     }
 
@@ -236,7 +242,49 @@ object CloudVoicePipeline {
 
         return runCatching {
             val obj = JSONObject(jsonStr)
-            val cleanText = obj.optString("clean_text", "").trim().ifEmpty { rawTranscript }
+            val rawClean = obj.optString("clean_text", "").trim().ifEmpty { rawTranscript }
+            val now = nowMillis ?: System.currentTimeMillis()
+            val llmNote = obj.optBoolean("is_note", false)
+            val declarativeNote = LocalReminderRephraser.isDeclarativeNoteIntent(rawTranscript)
+            val localDetectedNote = LocalReminderRephraser.detectNoteIntent(rawTranscript, now, zoneId)
+            val ambiguousNoteWithTime = LocalReminderRephraser.isAmbiguousNoteWithTime(rawTranscript, now, zoneId)
+            val localRecurrence = LocalRecurrenceParser.parse(rawTranscript)
+            val rawHasTime = LocalTimeParser.parse(rawTranscript, now, zoneId).hasTime
+
+            if (ambiguousNoteWithTime ||
+                (llmNote && !declarativeNote && !localDetectedNote && (rawHasTime || localRecurrence.rule.isRepeating))
+            ) {
+                val confirmText = rawClean.ifBlank { rawTranscript }
+                    .replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase(Locale.ROOT) else ch.toString() }
+                return@runCatching ParsedReminderResult(
+                    rawTranscript = rawTranscript,
+                    cleanText = confirmText,
+                    hasTime = false,
+                    triggerAtMillis = null,
+                    captureSource = source,
+                    isNote = false,
+                    recurrence = localRecurrence.rule.sanitized(),
+                )
+            }
+            val isNote = llmNote || localDetectedNote
+            if (isNote) {
+                val strippedNote = LocalReminderRephraser.stripNotePhrases(rawClean)
+                    .ifBlank { rawClean }
+                    .replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase(Locale.ROOT) else ch.toString() }
+                return@runCatching ParsedReminderResult(
+                    rawTranscript = rawTranscript,
+                    cleanText = strippedNote,
+                    hasTime = false,
+                    triggerAtMillis = null,
+                    captureSource = source,
+                    isNote = true,
+                    recurrence = RecurrenceRule.NONE,
+                )
+            }
+            val cleanText = rawClean
+            val llmRecurrence = parseRecurrenceJson(obj.optJSONObject("recurrence"))
+            val hasExplicitRecurrence = obj.has("recurrence") && !obj.isNull("recurrence")
+            val recurrence = if (hasExplicitRecurrence) llmRecurrence else localRecurrence.rule.sanitized()
             val hasTime = obj.optBoolean("has_time", false)
             val isoRaw = if (obj.isNull("trigger_iso")) "" else obj.optString("trigger_iso", "").trim()
 
@@ -250,15 +298,89 @@ object CloudVoicePipeline {
             } else {
                 parsedMillis != null
             }
+            val validMillis = if (hasTime && validFuture) parsedMillis else null
+
+            if (recurrence.isRepeating) {
+                return@runCatching if (validMillis != null) {
+                    val (alignedTrigger, anchoredRule) = RecurrenceCalculator.alignFirstTrigger(
+                        rule = recurrence,
+                        desiredTriggerMillis = validMillis,
+                        nowMillis = now,
+                        zoneId = zoneId,
+                    )
+                    ParsedReminderResult(
+                        rawTranscript = rawTranscript,
+                        cleanText = cleanText,
+                        hasTime = true,
+                        triggerAtMillis = alignedTrigger,
+                        captureSource = source,
+                        isNote = false,
+                        recurrence = anchoredRule,
+                    )
+                } else {
+                    ParsedReminderResult(
+                        rawTranscript = rawTranscript,
+                        cleanText = cleanText,
+                        hasTime = false,
+                        triggerAtMillis = null,
+                        captureSource = source,
+                        isNote = false,
+                        recurrence = recurrence.sanitized(),
+                    )
+                }
+            }
 
             ParsedReminderResult(
                 rawTranscript = rawTranscript,
                 cleanText = cleanText,
-                hasTime = hasTime && validFuture,
-                triggerAtMillis = if (hasTime && validFuture) parsedMillis else null,
+                hasTime = validMillis != null,
+                triggerAtMillis = validMillis,
                 captureSource = source,
+                isNote = false,
+                recurrence = RecurrenceRule.NONE,
             )
         }.getOrNull()
+    }
+
+    private fun parseRecurrenceJson(obj: JSONObject?): RecurrenceRule {
+        if (obj == null) return RecurrenceRule.NONE
+        val type = when (obj.optString("type", "none").trim().lowercase(Locale.ROOT)) {
+            "daily" -> RecurrenceType.DAILY
+            "every_n_days", "alternate_days", "alternative_days" -> RecurrenceType.EVERY_N_DAYS
+            "weekly" -> RecurrenceType.WEEKLY
+            "monthly" -> RecurrenceType.MONTHLY
+            "yearly", "annually" -> RecurrenceType.YEARLY
+            else -> RecurrenceType.NONE
+        }
+        if (type == RecurrenceType.NONE) return RecurrenceRule.NONE
+        val days = buildSet {
+            obj.optJSONArray("days_of_week")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val v = arr.optInt(i, -1)
+                    if (v in 1..7) add(v)
+                }
+            }
+        }
+        val months = buildSet {
+            obj.optJSONArray("months_of_year")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val v = arr.optInt(i, -1)
+                    if (v in 1..12) add(v)
+                }
+            }
+        }
+        val dom = if (obj.has("day_of_month") && !obj.isNull("day_of_month")) {
+            obj.optInt("day_of_month", -1).takeIf { it in 1..31 }
+        } else {
+            null
+        }
+        return RecurrenceRule(
+            type = type,
+            interval = obj.optInt("interval", 1),
+            daysOfWeek = days,
+            monthsOfYear = months,
+            dayOfMonth = dom,
+        ).sanitized()
     }
 
     private fun parseIsoLocalMillis(raw: String, zoneId: ZoneId): Long? {

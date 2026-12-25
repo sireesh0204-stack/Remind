@@ -160,8 +160,8 @@ class MainActivity : ComponentActivity() {
                             )
                         },
                         onDismiss = { viewModel.closeQuickSheet() },
-                        onSave = { cleanText, triggerAtMillis, ringtoneUri, ringtoneTitle ->
-                            if (triggerAtMillis != null && !NotificationManagerCompat.from(this).areNotificationsEnabled()) {
+                        onSave = { cleanText, triggerAtMillis, ringtoneUri, ringtoneTitle, isNote, recurrence ->
+                            if (!isNote && triggerAtMillis != null && !NotificationManagerCompat.from(this).areNotificationsEnabled()) {
                                 Toast.makeText(
                                     this,
                                     "Notifications are disabled — allow them so alarms can alert you.",
@@ -175,6 +175,8 @@ class MainActivity : ComponentActivity() {
                                 triggerAtMillis = triggerAtMillis,
                                 ringtoneUri = ringtoneUri,
                                 ringtoneTitle = ringtoneTitle,
+                                isNote = isNote,
+                                recurrence = recurrence,
                             )
                             viewModel.closeQuickSheet()
                         },

@@ -5,12 +5,15 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.portfolio.remind.domain.RecurrenceCalculator
 import com.portfolio.remind.model.CaptureSource
+import com.portfolio.remind.model.RecurrenceRule
 import com.portfolio.remind.model.ReminderItem
 import com.portfolio.remind.model.ReminderStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.time.ZoneId
 
 class ReminderRepository(context: Context) :
     SQLiteOpenHelper(context.applicationContext, DB_NAME, null, DB_VERSION) {
@@ -35,7 +38,8 @@ class ReminderRepository(context: Context) :
                 $C_RINGTONE_TITLE TEXT,
                 $C_CAPTURE_SOURCE TEXT NOT NULL,
                 $C_CREATED_AT INTEGER NOT NULL,
-                $C_UPDATED_AT INTEGER NOT NULL
+                $C_UPDATED_AT INTEGER NOT NULL,
+                $C_RECURRENCE TEXT
             )
             """.trimIndent(),
         )
@@ -43,7 +47,27 @@ class ReminderRepository(context: Context) :
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_reminders_trigger ON $TABLE($C_TRIGGER_AT)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            addColumnIfMissing(db, TABLE, C_RECURRENCE, "TEXT")
+        }
+    }
+
+    private fun addColumnIfMissing(db: SQLiteDatabase, table: String, column: String, typeSql: String) {
+        var exists = false
+        db.rawQuery("PRAGMA table_info($table)", null).use { cursor ->
+            val nameIdx = cursor.getColumnIndex("name")
+            while (cursor.moveToNext()) {
+                if (nameIdx >= 0 && cursor.getString(nameIdx) == column) {
+                    exists = true
+                    break
+                }
+            }
+        }
+        if (!exists) {
+            db.execSQL("ALTER TABLE $table ADD COLUMN $column $typeSql")
+        }
+    }
 
     @Synchronized
     fun insert(item: ReminderItem): ReminderItem {
@@ -58,6 +82,8 @@ class ReminderRepository(context: Context) :
             put(C_CAPTURE_SOURCE, item.captureSource.name)
             put(C_CREATED_AT, item.createdAtMillis)
             put(C_UPDATED_AT, now)
+            val recJson = RecurrenceCalculator.toJsonOrNull(item.recurrence)
+            if (recJson != null) put(C_RECURRENCE, recJson) else putNull(C_RECURRENCE)
         }
         val id = writableDatabase.insert(TABLE, null, values)
         if (id == -1L) {
@@ -80,6 +106,8 @@ class ReminderRepository(context: Context) :
             if (item.ringtoneTitle != null) put(C_RINGTONE_TITLE, item.ringtoneTitle) else putNull(C_RINGTONE_TITLE)
             put(C_CAPTURE_SOURCE, item.captureSource.name)
             put(C_UPDATED_AT, now)
+            val recJson = RecurrenceCalculator.toJsonOrNull(item.recurrence)
+            if (recJson != null) put(C_RECURRENCE, recJson) else putNull(C_RECURRENCE)
         }
         val rows = writableDatabase.update(TABLE, values, "$C_ID = ?", arrayOf(item.id.toString()))
         if (rows <= 0) {
@@ -128,6 +156,7 @@ class ReminderRepository(context: Context) :
         ringtoneUri: String? = null,
         ringtoneTitle: String? = null,
         status: ReminderStatus = ReminderStatus.SCHEDULED,
+        recurrence: RecurrenceRule? = null,
     ): ReminderItem? {
         val existing = getById(id) ?: return null
         return update(
@@ -137,8 +166,58 @@ class ReminderRepository(context: Context) :
                 ringtoneUri = ringtoneUri ?: existing.ringtoneUri,
                 ringtoneTitle = ringtoneTitle ?: existing.ringtoneTitle,
                 status = status,
+                recurrence = recurrence ?: existing.recurrence,
             ),
         )
+    }
+
+    @Synchronized
+    fun markAsNote(id: Long, cleanText: String? = null): ReminderItem? {
+        val existing = getById(id) ?: return null
+        return update(
+            existing.copy(
+                cleanText = cleanText ?: existing.cleanText,
+                triggerAtMillis = null,
+                status = ReminderStatus.NOTE,
+                recurrence = RecurrenceRule.NONE,
+            ),
+        )
+    }
+
+    @Synchronized
+    fun updateById(id: Long, transform: (ReminderItem) -> ReminderItem): ReminderItem? {
+        val existing = getById(id) ?: return null
+        return update(transform(existing))
+    }
+
+    @Synchronized
+    fun completeOrAdvance(
+        id: Long,
+        nowMillis: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        onlyIfDue: Boolean = false,
+    ): ReminderItem? {
+        val existing = getById(id) ?: return null
+        if (existing.recurrence.isRepeating) {
+            if (onlyIfDue && !RecurrenceCalculator.isDue(existing.triggerAtMillis, nowMillis)) {
+                return existing
+            }
+            val nextMillis = RecurrenceCalculator.nextOccurrenceAfter(
+                rule = existing.recurrence,
+                previousTriggerMillis = existing.triggerAtMillis,
+                nowMillis = nowMillis,
+                zoneId = zoneId,
+            )
+            if (nextMillis != null) {
+                return update(
+                    existing.copy(
+                        triggerAtMillis = nextMillis,
+                        status = ReminderStatus.SCHEDULED,
+                    ),
+                )
+            }
+        }
+        return markCompleted(id)
     }
 
     @Synchronized
@@ -169,6 +248,8 @@ class ReminderRepository(context: Context) :
         val triggerIdx = getColumnIndexOrThrow(C_TRIGGER_AT)
         val uriIdx = getColumnIndexOrThrow(C_RINGTONE_URI)
         val titleIdx = getColumnIndexOrThrow(C_RINGTONE_TITLE)
+        val recIdx = getColumnIndex(C_RECURRENCE)
+        val recJson = if (recIdx >= 0 && !isNull(recIdx)) getString(recIdx) else null
         return ReminderItem(
             id = getLong(getColumnIndexOrThrow(C_ID)),
             rawTranscript = getString(getColumnIndexOrThrow(C_RAW_TEXT)),
@@ -182,12 +263,13 @@ class ReminderRepository(context: Context) :
                 ?: CaptureSource.MANUAL,
             createdAtMillis = getLong(getColumnIndexOrThrow(C_CREATED_AT)),
             updatedAtMillis = getLong(getColumnIndexOrThrow(C_UPDATED_AT)),
+            recurrence = RecurrenceCalculator.fromJson(recJson),
         )
     }
 
     companion object {
         private const val DB_NAME = "remind.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val TABLE = "reminders"
 
         private const val C_ID = "id"
@@ -200,13 +282,14 @@ class ReminderRepository(context: Context) :
         private const val C_CAPTURE_SOURCE = "capture_source"
         private const val C_CREATED_AT = "created_at"
         private const val C_UPDATED_AT = "updated_at"
+        private const val C_RECURRENCE = "recurrence_json"
 
         private val REMINDER_SORT = Comparator<ReminderItem> { a, b ->
             val rankA = statusRank(a.status)
             val rankB = statusRank(b.status)
             if (rankA != rankB) return@Comparator rankA.compareTo(rankB)
             when (a.status) {
-                ReminderStatus.MISSING_TIME, ReminderStatus.COMPLETED ->
+                ReminderStatus.MISSING_TIME, ReminderStatus.NOTE, ReminderStatus.COMPLETED ->
                     b.updatedAtMillis.compareTo(a.updatedAtMillis)
                 ReminderStatus.SCHEDULED, ReminderStatus.SNOOZED ->
                     (a.triggerAtMillis ?: Long.MAX_VALUE).compareTo(b.triggerAtMillis ?: Long.MAX_VALUE)
@@ -217,7 +300,8 @@ class ReminderRepository(context: Context) :
             ReminderStatus.MISSING_TIME -> 0
             ReminderStatus.SNOOZED -> 1
             ReminderStatus.SCHEDULED -> 1
-            ReminderStatus.COMPLETED -> 2
+            ReminderStatus.NOTE -> 2
+            ReminderStatus.COMPLETED -> 3
         }
     }
 }

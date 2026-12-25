@@ -22,7 +22,10 @@ class ReminderAlarmScheduler(private val context: Context) {
 
     fun schedule(reminder: ReminderItem, allowImmediatePast: Boolean = false) {
         val triggerAt = reminder.triggerAtMillis ?: return
-        if (reminder.status == ReminderStatus.COMPLETED || reminder.status == ReminderStatus.MISSING_TIME) {
+        if (reminder.status == ReminderStatus.COMPLETED ||
+            reminder.status == ReminderStatus.MISSING_TIME ||
+            reminder.status == ReminderStatus.NOTE
+        ) {
             cancel(reminder.id)
             return
         }

@@ -136,7 +136,9 @@ class TranscriptReducer(private val replaceOnFinal: Boolean = true) {
 
     fun bestFinalText(): String {
         return if (replaceOnFinal) {
-            finalText.ifBlank { interimText }.trim()
+            val f = finalText.trim()
+            val i = interimText.trim()
+            if (i.length > f.length && i.startsWith(f, ignoreCase = true)) i else f.ifEmpty { i }
         } else {
             listOf(finalText.trim(), interimText.trim())
                 .filter { it.isNotEmpty() }

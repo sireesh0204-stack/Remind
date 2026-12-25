@@ -92,4 +92,18 @@ class GeminiLiveProtocolTest {
         replace.onInterim("Buy milk at 7 pm")
         assertEquals("Buy milk at 7 pm", replace.liveDisplayText())
     }
+
+    @Test
+    fun reducerBestFinalTextPrefersLongerExtendingInterimOnlyWhenReplacing() {
+        val replace = TranscriptReducer(replaceOnFinal = true)
+        replace.onFinal("Buy milk")
+        replace.onInterim("Buy milk at 7 pm")
+        assertEquals("Buy milk at 7 pm", replace.bestFinalText())
+
+        replace.onInterim("Buy")
+        assertEquals("Buy milk", replace.bestFinalText())
+
+        replace.onInterim("something else")
+        assertEquals("Buy milk", replace.bestFinalText())
+    }
 }

@@ -5,6 +5,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.portfolio.remind.RemindApplication
+import com.portfolio.remind.domain.LocalTimeParser
+import com.portfolio.remind.model.ReminderStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -25,7 +27,19 @@ class BootReceiver : BroadcastReceiver() {
                     runCatching {
                         AlarmRingingService.restoreAlarmVolumeIfStale(app)
                         val alarms = app.reminderRepository.getScheduledAlarms()
-                        val staggered = app.alarmScheduler.rescheduleAll(alarms)
+                        val (overdueRepeating, regularAlarms) = alarms.partition {
+                            it.recurrence.isRepeating && !LocalTimeParser.isValidFutureTrigger(it.triggerAtMillis)
+                        }
+                        for (item in overdueRepeating) {
+                            val advanced = app.reminderRepository.completeOrAdvance(item.id, onlyIfDue = true)
+                            if (advanced != null &&
+                                advanced.status == ReminderStatus.SCHEDULED &&
+                                advanced.triggerAtMillis != null
+                            ) {
+                                app.alarmScheduler.schedule(advanced)
+                            }
+                        }
+                        val staggered = app.alarmScheduler.rescheduleAll(regularAlarms)
                         for (item in staggered) {
                             val trigger = item.triggerAtMillis ?: continue
                             app.reminderRepository.setAlarmTime(

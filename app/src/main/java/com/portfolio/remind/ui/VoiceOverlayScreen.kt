@@ -7,9 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,9 +34,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PriorityHigh
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -50,12 +50,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -81,12 +86,19 @@ sealed interface VoiceOverlayState {
         val cleanText: String,
         val triggerAtMillis: Long,
         val note: String? = null,
+        val recurrenceBadge: String? = null,
+    ) : VoiceOverlayState
+
+    data class NoteConfirmed(
+        val cleanText: String,
+        val note: String? = null,
     ) : VoiceOverlayState
 
     data class MissingTime(
         val reminderId: Long,
         val cleanText: String,
         val note: String? = null,
+        val recurrenceBadge: String? = null,
     ) : VoiceOverlayState
 
     data class Error(
@@ -98,16 +110,22 @@ sealed interface VoiceOverlayState {
 @Composable
 fun VoiceOverlayScreen(
     state: VoiceOverlayState,
+    launchedFromAssist: Boolean = false,
     onStopAndSave: () -> Unit,
     onRetry: () -> Unit,
     onQuickAssignTime: (reminderId: Long, triggerAtMillis: Long) -> Unit,
     onPickCustomTime: (reminderId: Long) -> Unit,
+    onSaveAsNote: (reminderId: Long) -> Unit = {},
+    onDiscardDraft: (reminderId: Long) -> Unit = {},
     onClose: () -> Unit,
 ) {
     val colors = remindColors()
     val context = LocalContext.current
     val is24Hour = DateFormat.is24HourFormat(context)
-    val canDismissOnScrim = state !is VoiceOverlayState.Processing && state !is VoiceOverlayState.Confirmed
+    val canDismissOnScrim = state is VoiceOverlayState.RequestingPermission ||
+        state is VoiceOverlayState.MissingTime ||
+        state is VoiceOverlayState.Error
+    val scrimInteractionSource = remember { MutableInteractionSource() }
 
     // Prevent losing save confirmation while transcription/rewrite is committing.
     BackHandler(enabled = state is VoiceOverlayState.Processing) { }
@@ -118,25 +136,35 @@ fun VoiceOverlayScreen(
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
             .windowInsetsPadding(WindowInsets.displayCutout)
-            .imePadding()
-            .clickable(
-                enabled = canDismissOnScrim,
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClose,
-            ),
+            .imePadding(),
         contentAlignment = Alignment.BottomCenter,
     ) {
+        // Sibling scrim keeps TalkBack from merging card content into an onClose action.
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .then(
+                    if (canDismissOnScrim) {
+                        Modifier.clickable(
+                            interactionSource = scrimInteractionSource,
+                            indication = null,
+                            onClickLabel = "Close",
+                            onClick = onClose,
+                        )
+                    } else {
+                        Modifier
+                    },
+                ),
+        )
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp)
-                .pointerInput(Unit) { detectTapGestures { } },
+                .padding(12.dp),
             color = colors.surfaceCard,
             shape = RoundedCornerShape(30.dp),
             border = BorderStroke(
                 width = if (state is VoiceOverlayState.MissingTime) 2.dp else 1.dp,
-                color = if (state is VoiceOverlayState.MissingTime) colors.error else colors.outlineVariant,
+                color = if (state is VoiceOverlayState.MissingTime) colors.primary else colors.outlineVariant,
             ),
             shadowElevation = 12.dp,
         ) {
@@ -183,10 +211,15 @@ fun VoiceOverlayScreen(
                             textAlign = TextAlign.Center,
                         )
                         Text(
-                            text = if (state.isCloudWavMode) {
-                                "Auto-saves after 5s idle · or tap Stop & Send"
-                            } else {
-                                "Auto-saves after 5s idle · or tap Done"
+                            text = when {
+                                launchedFromAssist && state.isCloudWavMode ->
+                                    "Release Side button, pause 5s, or tap Stop & Send"
+                                launchedFromAssist ->
+                                    "Release Side button, pause 5s, or tap Done"
+                                state.isCloudWavMode ->
+                                    "Pause 5s, or tap Stop & Send"
+                                else ->
+                                    "Pause 5s, or tap Done"
                             },
                             fontSize = 12.sp,
                             color = colors.onSurfaceVariant,
@@ -261,6 +294,50 @@ fun VoiceOverlayScreen(
                             color = colors.success,
                             style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
                             textAlign = TextAlign.Center,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        if (!state.recurrenceBadge.isNullOrBlank()) {
+                            RepeatBadgePill(state.recurrenceBadge)
+                        }
+                        Text(
+                            text = state.cleanText,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.onSurface,
+                            textAlign = TextAlign.Center,
+                        )
+                        if (!state.note.isNullOrBlank()) {
+                            Text(
+                                text = state.note,
+                                fontSize = 12.sp,
+                                color = colors.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+
+                    is VoiceOverlayState.NoteConfirmed -> {
+                        Box(
+                            modifier = Modifier
+                                .size(54.dp)
+                                .clip(CircleShape)
+                                .background(colors.primaryContainer),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Description,
+                                contentDescription = null,
+                                tint = colors.primary,
+                                modifier = Modifier.size(30.dp),
+                            )
+                        }
+                        Text(
+                            text = "Note saved",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = colors.primary,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         )
                         Text(
                             text = state.cleanText,
@@ -281,9 +358,9 @@ fun VoiceOverlayScreen(
 
                     is VoiceOverlayState.MissingTime -> {
                         Surface(
-                            color = colors.errorContainer,
+                            color = colors.primaryContainer,
                             shape = RoundedCornerShape(999.dp),
-                            border = BorderStroke(1.dp, colors.error),
+                            border = BorderStroke(1.dp, colors.primary),
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
@@ -294,24 +371,31 @@ fun VoiceOverlayScreen(
                                     modifier = Modifier
                                         .size(22.dp)
                                         .clip(CircleShape)
-                                        .background(colors.error),
+                                        .background(colors.primary),
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.PriorityHigh,
-                                        contentDescription = "Missing time",
-                                        tint = colors.onError,
+                                        contentDescription = "Confirmation needed",
+                                        tint = colors.onPrimary,
                                         modifier = Modifier.size(15.dp),
                                     )
                                 }
                                 Text(
-                                    text = "Saved - you missed the time",
+                                    text = "Reminder or Note?",
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = colors.error,
+                                    color = colors.primary,
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                                 )
                             }
                         }
+                        Text(
+                            text = "You didn't mention a time or say 'note'.",
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                        )
                         Text(
                             text = state.cleanText,
                             fontSize = 18.sp,
@@ -319,6 +403,9 @@ fun VoiceOverlayScreen(
                             color = colors.onSurface,
                             textAlign = TextAlign.Center,
                         )
+                        if (!state.recurrenceBadge.isNullOrBlank()) {
+                            RepeatBadgePill("Repeats: ${state.recurrenceBadge}")
+                        }
                         if (!state.note.isNullOrBlank()) {
                             Text(
                                 text = state.note,
@@ -327,6 +414,26 @@ fun VoiceOverlayScreen(
                                 textAlign = TextAlign.Center,
                             )
                         }
+                        Button(
+                            onClick = { onSaveAsNote(state.reminderId) },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.primary,
+                                contentColor = colors.onPrimary,
+                            ),
+                        ) {
+                            Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Save as Note", fontWeight = FontWeight.Bold)
+                        }
+                        Text(
+                            text = "OR SET REMINDER TIME",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.2.sp,
+                            color = colors.onSurfaceVariant,
+                        )
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -356,25 +463,32 @@ fun VoiceOverlayScreen(
                                 modifier = Modifier.heightIn(min = 48.dp),
                             )
                         }
+                        var confirmDiscard by remember(state.reminderId) { mutableStateOf(false) }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             OutlinedButton(
-                                onClick = onClose,
+                                onClick = {
+                                    if (confirmDiscard) {
+                                        onDiscardDraft(state.reminderId)
+                                    } else {
+                                        confirmDiscard = true
+                                    }
+                                },
                                 modifier = Modifier.weight(1f).heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(16.dp),
                             ) {
-                                Text("Done", fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = if (confirmDiscard) "Confirm Discard" else "Discard",
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.error,
+                                )
                             }
-                            Button(
+                            OutlinedButton(
                                 onClick = onRetry,
                                 modifier = Modifier.weight(1f).heightIn(min = 50.dp),
                                 shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.primary,
-                                    contentColor = colors.onPrimary,
-                                ),
                             ) {
                                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -413,6 +527,34 @@ fun VoiceOverlayScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun RepeatBadgePill(label: String) {
+    val colors = remindColors()
+    Surface(
+        color = colors.primaryContainer,
+        shape = RoundedCornerShape(999.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Repeat,
+                contentDescription = null,
+                tint = colors.primary,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.primary,
+            )
         }
     }
 }
