@@ -5,3 +5,4 @@
 | `e6b7a2d` | Initial Remind Android voice-reminder app (`37/37` tests, debug APK) | `gate: pass` \| `review: done` (Opus 5.5 APPROVE) |
 | `24a9162` | VoiceFlow-matched provider settings, Gemini Live WS, Carbon fixes (`67/67` tests) | `gate: pass` \| `review: skipped (I will check myself as an user)` |
 | `e3dae51` | 5s idle auto-save, fast Done, API 35 QA hardening (`82/82` tests) | `gate: pass` \| `review: done` (Opus 5.5 APPROVE) |
+| `2abc434` | Recurring reminders (DB v2), 3-way notes, side-button release, branded icon (`120/120` + `3/3` API 35) | `gate: pass` \| `review: done` (Opus 5.5 APPROVE) |
