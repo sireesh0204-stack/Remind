@@ -8,16 +8,11 @@ enum class ReminderStatus {
 }
 
 enum class CaptureSource {
+    GEMINI_LIVE_WS,
     CLOUD_API,
     HYBRID_STREAM_REWRITE,
     OFFLINE_LOCAL,
     MANUAL,
-}
-
-enum class ApiProviderFormat(val displayName: String) {
-    OPENAI_COMPATIBLE("OpenAI / Groq"),
-    GEMINI("Gemini"),
-    OFFLINE_ONLY("Offline Local"),
 }
 
 enum class ThemeMode(val displayName: String) {
@@ -40,16 +35,13 @@ data class ReminderItem(
 )
 
 data class AppSettings(
-    val transcriberFormat: ApiProviderFormat = ApiProviderFormat.OPENAI_COMPATIBLE,
-    val transcriberBaseUrl: String = "https://api.groq.com/openai/v1",
-    val transcriberModel: String = "whisper-large-v3-turbo",
-    val transcriberApiKey: String = "",
-    val rewriteFormat: ApiProviderFormat = ApiProviderFormat.OPENAI_COMPATIBLE,
-    val rewriteBaseUrl: String = "https://api.groq.com/openai/v1",
-    val rewriteModel: String = "llama-3.1-8b-instant",
-    val rewriteApiKey: String = "",
+    val providers: List<ApiProviderProfile> = ApiProviderProfile.defaultBuiltInProviders(),
+    val activeVoiceProviderId: String = ApiProviderProfile.DEFAULT_GEMINI_ID,
+    val activeVoiceModelId: String = ApiProviderProfile.DEFAULT_VOICE_MODEL_ID,
+    val activeRewriteProviderId: String = ApiProviderProfile.DEFAULT_GEMINI_ID,
+    val activeRewriteModelId: String = ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID,
+    val useDifferentRewriteProvider: Boolean = false,
     val clearSentenceRewrite: Boolean = true,
-    val preferLiveStreaming: Boolean = true,
     val defaultRingtoneUri: String? = null,
     val defaultRingtoneTitle: String = "Default Alarm",
     val ringOnSilent: Boolean = true,
@@ -57,17 +49,25 @@ data class AppSettings(
     val speakConfirmations: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM_ADAPTIVE,
 ) {
-    override fun toString(): String {
-        val tKey = if (transcriberApiKey.isBlank()) "" else "<redacted>"
-        val rKey = if (rewriteApiKey.isBlank()) "" else "<redacted>"
-        return "AppSettings(transcriberFormat=$transcriberFormat, transcriberBaseUrl=$transcriberBaseUrl, " +
-            "transcriberModel=$transcriberModel, transcriberApiKey=$tKey, " +
-            "rewriteFormat=$rewriteFormat, rewriteBaseUrl=$rewriteBaseUrl, " +
-            "rewriteModel=$rewriteModel, rewriteApiKey=$rKey, " +
-            "clearSentenceRewrite=$clearSentenceRewrite, preferLiveStreaming=$preferLiveStreaming, " +
-            "defaultRingtoneUri=$defaultRingtoneUri, defaultRingtoneTitle=$defaultRingtoneTitle, " +
-            "ringOnSilent=$ringOnSilent, snoozeMinutes=$snoozeMinutes, " +
-            "speakConfirmations=$speakConfirmations, themeMode=$themeMode)"
+    fun activeVoiceProvider(): ApiProviderProfile? =
+        providers.firstOrNull { it.id == activeVoiceProviderId } ?: providers.firstOrNull()
+
+    fun activeVoiceModel(): DiscoveredModel? {
+        val provider = activeVoiceProvider() ?: return null
+        return provider.voiceModels.firstOrNull { it.id == activeVoiceModelId }
+            ?: provider.allModels.firstOrNull { it.id == activeVoiceModelId }
+    }
+
+    fun activeRewriteProvider(): ApiProviderProfile? =
+        providers.firstOrNull { it.id == activeRewriteProviderId } ?: activeVoiceProvider()
+
+    fun effectiveRewriteProvider(): ApiProviderProfile? {
+        if (!useDifferentRewriteProvider) {
+            val voice = activeVoiceProvider() ?: return null
+            val canRewrite = voice.rewriteModels.isNotEmpty() || voice.type == ApiProviderType.LOCAL_ON_DEVICE
+            return if (canRewrite) voice else null
+        }
+        return activeRewriteProvider()
     }
 }
 

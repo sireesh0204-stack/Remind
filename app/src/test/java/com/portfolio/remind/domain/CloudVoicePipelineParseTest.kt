@@ -1,5 +1,6 @@
 package com.portfolio.remind.domain
 
+import com.portfolio.remind.model.ApiProviderProfile
 import com.portfolio.remind.model.AppSettings
 import com.portfolio.remind.model.CaptureSource
 import org.junit.Assert.assertEquals
@@ -78,6 +79,31 @@ class CloudVoicePipelineParseTest {
     }
 
     @Test
+    fun parsesAnthropicMessagesResponse() {
+        val body = """
+            {
+              "content": [
+                {
+                  "type": "text",
+                  "text": "{\"clean_text\":\"Call dentist\",\"has_time\":false,\"trigger_iso\":null}"
+                }
+              ]
+            }
+        """.trimIndent()
+        val content = CloudVoicePipeline.parseAnthropicRewriteResponse(body)
+        assertNotNull(content)
+        val parsed = CloudVoicePipeline.extractReminderJson(
+            modelText = content!!,
+            rawTranscript = "um call dentist",
+            zoneId = zone,
+            source = CaptureSource.HYBRID_STREAM_REWRITE,
+        )
+        assertNotNull(parsed)
+        assertEquals("Call dentist", parsed!!.cleanText)
+        assertFalse(parsed.hasTime)
+    }
+
+    @Test
     fun malformedModelOutputReturnsNullForFallback() {
         val parsed = CloudVoicePipeline.extractReminderJson(
             modelText = "Sorry, I did not understand that.",
@@ -111,25 +137,66 @@ class CloudVoicePipelineParseTest {
             "https://api.groq.com/openai/v1",
             CloudVoicePipeline.validateHttpsBaseUrl("https://api.groq.com/openai/v1/"),
         )
-        val httpFailed = runCatching {
-            CloudVoicePipeline.validateHttpsBaseUrl("http://api.example.com/v1")
-        }.isFailure
-        assertTrue(httpFailed)
-        val schemelessFailed = runCatching {
-            CloudVoicePipeline.validateHttpsBaseUrl("api.example.com/v1")
-        }.isFailure
-        assertTrue(schemelessFailed)
+        assertTrue(runCatching { CloudVoicePipeline.validateHttpsBaseUrl("http://api.example.com/v1") }.isFailure)
+        assertTrue(runCatching { CloudVoicePipeline.validateHttpsBaseUrl("api.example.com/v1") }.isFailure)
+        assertTrue(runCatching { CloudVoicePipeline.validateHttpsBaseUrl("https://api.example.com/v1?foo=bar") }.isFailure)
+        assertTrue(runCatching { CloudVoicePipeline.validateHttpsBaseUrl("https://api.example.com/v1#frag") }.isFailure)
+        assertTrue(runCatching { CloudVoicePipeline.validateHttpsBaseUrl("https://user:pass@api.example.com/v1") }.isFailure)
+        assertTrue(runCatching { CloudVoicePipeline.validateHttpsBaseUrl("https://localhost/v1") }.isFailure)
+        assertTrue(runCatching { CloudVoicePipeline.validateHttpsBaseUrl("https://127.0.0.1/v1") }.isFailure)
+        assertTrue(runCatching { CloudVoicePipeline.validateHttpsBaseUrl("https://[::1]/v1") }.isFailure)
+        assertTrue(runCatching { CloudVoicePipeline.validateHttpsBaseUrl("https://169.254.169.254/latest") }.isFailure)
     }
 
     @Test
-    fun appSettingsToStringRedactsSecrets() {
-        val s = AppSettings(
-            transcriberApiKey = "gsk_super_secret_123",
-            rewriteApiKey = "AIza_super_secret_456",
+    fun skipsThoughtAndThinkingBlocksInGeminiAndAnthropicResponses() {
+        val gemini = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      {"thought": true, "text": "thinking..."},
+                      {"text": "{\"clean_text\":\"Walk dog\",\"has_time\":false,\"trigger_iso\":null}"}
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val gText = CloudVoicePipeline.parseGeminiRewriteResponse(gemini)
+        assertNotNull(gText)
+        assertEquals("Walk dog", CloudVoicePipeline.extractReminderJson(gText!!, "walk dog", zone, CaptureSource.CLOUD_API)?.cleanText)
+
+        val anthropic = """
+            {
+              "content": [
+                {"type": "thinking", "thinking": "reasoning..."},
+                {"type": "text", "text": "{\"clean_text\":\"Water plants\",\"has_time\":false,\"trigger_iso\":null}"}
+              ]
+            }
+        """.trimIndent()
+        val aText = CloudVoicePipeline.parseAnthropicRewriteResponse(anthropic)
+        assertNotNull(aText)
+        assertEquals("Water plants", CloudVoicePipeline.extractReminderJson(aText!!, "water plants", zone, CaptureSource.CLOUD_API)?.cleanText)
+    }
+
+    @Test
+    fun encodePathSegmentStripsModelsPrefixWithoutSlashEncoding() {
+        assertEquals(
+            "gemini-3.5-flash-lite",
+            CloudVoicePipeline.encodePathSegment("models/gemini-3.5-flash-lite".trim().removePrefix("models/")),
         )
-        val text = s.toString()
-        assertFalse(text.contains("gsk_super_secret_123"))
-        assertFalse(text.contains("AIza_super_secret_456"))
-        assertTrue(text.contains("<redacted>"))
+    }
+
+    @Test
+    fun defaultModelsMatchVoiceFlowGeminiLiveAndFlashLite() {
+        val s = AppSettings()
+        assertEquals(ApiProviderProfile.DEFAULT_GEMINI_ID, s.activeVoiceProviderId)
+        assertEquals("gemini-transcribe-live-1", s.activeVoiceModelId)
+        assertEquals(ApiProviderProfile.DEFAULT_GEMINI_ID, s.activeRewriteProviderId)
+        assertEquals("gemini-3.5-flash-lite", s.activeRewriteModelId)
+        assertFalse(s.useDifferentRewriteProvider)
+        assertEquals(ApiProviderProfile.DEFAULT_GEMINI_ID, s.effectiveRewriteProvider()?.id)
     }
 }

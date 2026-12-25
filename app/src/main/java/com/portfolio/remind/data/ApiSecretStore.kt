@@ -16,14 +16,41 @@ sealed interface SecretReadResult {
     data object DecryptFailed : SecretReadResult
 }
 
+internal interface SecretBackend {
+    fun saveProviderKey(providerId: String, value: String): Boolean
+    fun readProviderKey(providerId: String): SecretReadResult
+    fun getProviderKey(providerId: String): String
+    fun removeProviderKey(providerId: String): Boolean
+}
+
 /**
- * Encrypts BYOK API keys at rest using AndroidKeyStore AES-256-GCM
- * with the secret name bound as Associated Authenticated Data (AAD).
+ * Encrypts per-provider BYOK API keys at rest using AndroidKeyStore AES-256-GCM
+ * with the secret key name bound as Associated Authenticated Data (AAD).
  * Never logs or throws plaintext secrets.
  */
-class ApiSecretStore(context: Context) {
+class ApiSecretStore(context: Context) : SecretBackend {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    override fun saveProviderKey(providerId: String, value: String): Boolean {
+        return putSecret(providerKeyName(providerId), value)
+    }
+
+    override fun readProviderKey(providerId: String): SecretReadResult {
+        return readSecret(providerKeyName(providerId))
+    }
+
+    override fun getProviderKey(providerId: String): String {
+        return getSecret(providerKeyName(providerId))
+    }
+
+    fun hasProviderKey(providerId: String): Boolean {
+        return readProviderKey(providerId) is SecretReadResult.Found
+    }
+
+    override fun removeProviderKey(providerId: String): Boolean {
+        return clearSecret(providerKeyName(providerId))
+    }
 
     fun putSecret(name: String, value: String): Boolean {
         return runCatching {
@@ -77,6 +104,8 @@ class ApiSecretStore(context: Context) {
         }
     }
 
+    private fun providerKeyName(providerId: String): String = "provider_key_${providerId.trim()}"
+
     @Synchronized
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
@@ -102,8 +131,5 @@ class ApiSecretStore(context: Context) {
         private const val KEY_ALIAS = "remind_api_secret_aes256_gcm"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
-
-        const val KEY_TRANSCRIBER = "transcriber_api_key"
-        const val KEY_REWRITE = "rewrite_api_key"
     }
 }

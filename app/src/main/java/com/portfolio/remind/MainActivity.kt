@@ -63,13 +63,11 @@ class MainActivity : ComponentActivity() {
             val settings by viewModel.settings.collectAsState()
             val filter by viewModel.filter.collectAsState()
             val nav by viewModel.navState.collectAsState()
-            val transcriberDecryptFailed by viewModel.transcriberDecryptFailed.collectAsState()
-            val rewriteDecryptFailed by viewModel.rewriteDecryptFailed.collectAsState()
+            val providerHasKey by viewModel.providerHasKey.collectAsState()
+            val decryptFailedProviders by viewModel.decryptFailedProviders.collectAsState()
             val secretSaveError by viewModel.secretSaveError.collectAsState()
-            val transcriberTest by viewModel.transcriberTest.collectAsState()
-            val rewriteTest by viewModel.rewriteTest.collectAsState()
-            val testingTranscriber by viewModel.testingTranscriber.collectAsState()
-            val testingRewrite by viewModel.testingRewrite.collectAsState()
+            val busyProviderId by viewModel.busyProviderId.collectAsState()
+            val providerStatusBanner by viewModel.providerStatusBanner.collectAsState()
 
             val editingReminder = nav.editingReminderId?.let { id ->
                 reminders.firstOrNull { it.id == id }
@@ -82,18 +80,21 @@ class MainActivity : ComponentActivity() {
                 if (nav.showSettings) {
                     SettingsScreen(
                         settings = settings,
-                        transcriberDecryptFailed = transcriberDecryptFailed,
-                        rewriteDecryptFailed = rewriteDecryptFailed,
+                        providerHasKey = providerHasKey,
+                        decryptFailedProviders = decryptFailedProviders,
                         secretSaveError = secretSaveError,
-                        transcriberTest = transcriberTest,
-                        rewriteTest = rewriteTest,
-                        testingTranscriber = testingTranscriber,
-                        testingRewrite = testingRewrite,
+                        busyProviderId = busyProviderId,
+                        statusBanner = providerStatusBanner,
                         onUpdateSettings = { viewModel.updateSettings(it) },
-                        onClearTranscriberKey = { viewModel.clearTranscriberKey() },
-                        onClearRewriteKey = { viewModel.clearRewriteKey() },
-                        onTestTranscriber = { viewModel.testTranscriberConnection() },
-                        onTestRewrite = { viewModel.testRewriteConnection() },
+                        onSelectVoiceModel = { pid, mid -> viewModel.selectVoiceModel(pid, mid) },
+                        onSelectRewriteModel = { pid, mid -> viewModel.selectRewriteModel(pid, mid) },
+                        onSetUseDifferentRewriteProvider = { viewModel.setUseDifferentRewriteProvider(it) },
+                        onUpsertProvider = { profile, active -> viewModel.upsertProvider(profile, active) },
+                        onRemoveProvider = { viewModel.removeProvider(it) },
+                        onSaveKeyAndFetch = { profile, key, forVoice -> viewModel.saveKeyAndFetchModels(profile, key, forVoice) },
+                        onClearProviderKey = { viewModel.clearProviderKey(it) },
+                        onTestGeminiLiveWs = { viewModel.testGeminiLiveHandshake(it) },
+                        onDismissBanner = { viewModel.dismissProviderBanner() },
                         onPickDefaultRingtone = {
                             launchRingtonePicker(isDefault = true, currentUri = settings.defaultRingtoneUri)
                         },

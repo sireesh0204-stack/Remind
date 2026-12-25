@@ -1,133 +1,318 @@
 package com.portfolio.remind.data
 
 import android.content.Context
-import com.portfolio.remind.model.ApiProviderFormat
+import android.content.SharedPreferences
+import com.portfolio.remind.model.ApiProviderProfile
+import com.portfolio.remind.model.ApiProviderType
 import com.portfolio.remind.model.AppSettings
 import com.portfolio.remind.model.ThemeMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
-class SettingsRepository(context: Context) {
+class SettingsRepository internal constructor(
+    private val prefs: SharedPreferences,
+    private val secretStore: SecretBackend,
+    private val secretExecutor: Executor,
+) {
 
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val secretStore = ApiSecretStore(context)
-    private val secretExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "RemindSecretStore").apply { isDaemon = true }
-    }
-
-    private val _transcriberDecryptFailed = MutableStateFlow(false)
-    val transcriberDecryptFailed: StateFlow<Boolean> = _transcriberDecryptFailed.asStateFlow()
-
-    private val _rewriteDecryptFailed = MutableStateFlow(false)
-    val rewriteDecryptFailed: StateFlow<Boolean> = _rewriteDecryptFailed.asStateFlow()
-
-    private val _secretSaveError = MutableStateFlow<String?>(null)
-    val secretSaveError: StateFlow<String?> = _secretSaveError.asStateFlow()
-
-    @Volatile
-    private var lastSavedTranscriberKey: String = ""
-
-    @Volatile
-    private var lastSavedRewriteKey: String = ""
+    constructor(context: Context) : this(
+        prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+        secretStore = ApiSecretStore(context),
+        secretExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "RemindSecretStore").apply { isDaemon = true }
+        },
+    )
 
     private val _settings = MutableStateFlow(load())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
+    private val _providerHasKey = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val providerHasKey: StateFlow<Map<String, Boolean>> = _providerHasKey.asStateFlow()
+
+    private val _decryptFailedProviders = MutableStateFlow<Set<String>>(emptySet())
+    val decryptFailedProviders: StateFlow<Set<String>> = _decryptFailedProviders.asStateFlow()
+
+    private val _secretSaveError = MutableStateFlow<String?>(null)
+    val secretSaveError: StateFlow<String?> = _secretSaveError.asStateFlow()
+
     val current: AppSettings
         get() = _settings.value
 
+    init {
+        refreshKeyStatesAsync()
+    }
+
     fun update(transform: (AppSettings) -> AppSettings) {
-        val prev = _settings.value
-        val next = transform(prev)
+        val next = transform(_settings.value)
         save(next)
         _settings.value = next
     }
 
-    fun clearTranscriberKey() {
-        lastSavedTranscriberKey = ""
-        _transcriberDecryptFailed.value = false
-        _settings.value = _settings.value.copy(transcriberApiKey = "")
-        secretExecutor.execute { secretStore.clearSecret(ApiSecretStore.KEY_TRANSCRIBER) }
+    fun selectActiveVoiceModel(providerId: String, modelId: String) {
+        update { cfg ->
+            var nextRewriteProviderId = cfg.activeRewriteProviderId
+            var nextRewriteModelId = cfg.activeRewriteModelId
+            if (!cfg.useDifferentRewriteProvider) {
+                val p = cfg.providers.firstOrNull { it.id == providerId }
+                if (p != null && (p.rewriteModels.isNotEmpty() || p.type == ApiProviderType.LOCAL_ON_DEVICE)) {
+                    nextRewriteProviderId = providerId
+                    nextRewriteModelId = when {
+                        p.type == ApiProviderType.LOCAL_ON_DEVICE -> ApiProviderProfile.LOCAL_REWRITE_MODEL_ID
+                        cfg.activeRewriteProviderId == providerId && cfg.activeRewriteModelId.isNotBlank() ->
+                            cfg.activeRewriteModelId
+                        p.type == ApiProviderType.GEMINI -> ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID
+                        else -> p.rewriteModels.first().id
+                    }
+                }
+            }
+            cfg.copy(
+                activeVoiceProviderId = providerId,
+                activeVoiceModelId = modelId.trim(),
+                activeRewriteProviderId = nextRewriteProviderId,
+                activeRewriteModelId = nextRewriteModelId,
+            )
+        }
     }
 
-    fun clearRewriteKey() {
-        lastSavedRewriteKey = ""
-        _rewriteDecryptFailed.value = false
-        _settings.value = _settings.value.copy(rewriteApiKey = "")
-        secretExecutor.execute { secretStore.clearSecret(ApiSecretStore.KEY_REWRITE) }
+    fun selectActiveRewriteModel(providerId: String, modelId: String) {
+        update { cfg ->
+            cfg.copy(
+                activeRewriteProviderId = providerId,
+                activeRewriteModelId = modelId.trim(),
+            )
+        }
+    }
+
+    fun setUseDifferentRewriteProvider(enabled: Boolean) {
+        update { cfg ->
+            if (!enabled) {
+                val voice = cfg.activeVoiceProvider()
+                val canShare = voice != null &&
+                    (voice.rewriteModels.isNotEmpty() || voice.type == ApiProviderType.LOCAL_ON_DEVICE)
+                if (canShare && voice != null) {
+                    val nextModel = when {
+                        voice.type == ApiProviderType.LOCAL_ON_DEVICE -> ApiProviderProfile.LOCAL_REWRITE_MODEL_ID
+                        cfg.activeRewriteProviderId == voice.id && cfg.activeRewriteModelId.isNotBlank() ->
+                            cfg.activeRewriteModelId
+                        voice.type == ApiProviderType.GEMINI -> ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID
+                        else -> voice.rewriteModels.first().id
+                    }
+                    cfg.copy(
+                        useDifferentRewriteProvider = false,
+                        activeRewriteProviderId = voice.id,
+                        activeRewriteModelId = nextModel,
+                    )
+                } else {
+                    cfg.copy(useDifferentRewriteProvider = false)
+                }
+            } else {
+                cfg.copy(useDifferentRewriteProvider = true)
+            }
+        }
+    }
+
+    fun upsertProvider(profile: ApiProviderProfile, selectAsActive: Boolean = false) {
+        update { cfg ->
+            val idx = cfg.providers.indexOfFirst { it.id == profile.id }
+            val nextProviders = if (idx >= 0) {
+                cfg.providers.toMutableList().apply { set(idx, profile) }
+            } else {
+                cfg.providers + profile
+            }
+
+            var nextVoiceProviderId = cfg.activeVoiceProviderId
+            var nextVoiceModelId = cfg.activeVoiceModelId
+            var nextRewriteProviderId = cfg.activeRewriteProviderId
+            var nextRewriteModelId = cfg.activeRewriteModelId
+
+            if (selectAsActive || cfg.activeVoiceProviderId == profile.id) {
+                if (selectAsActive) nextVoiceProviderId = profile.id
+                if (profile.voiceModels.isNotEmpty() &&
+                    profile.voiceModels.none { it.id == nextVoiceModelId } &&
+                    profile.allModels.none { it.id == nextVoiceModelId }
+                ) {
+                    nextVoiceModelId = profile.voiceModels.first().id
+                }
+            }
+
+            if (selectAsActive || cfg.activeRewriteProviderId == profile.id) {
+                if (selectAsActive && profile.rewriteModels.isNotEmpty()) {
+                    nextRewriteProviderId = profile.id
+                }
+                if (profile.rewriteModels.isNotEmpty() &&
+                    profile.rewriteModels.none { it.id == nextRewriteModelId } &&
+                    profile.allModels.none { it.id == nextRewriteModelId }
+                ) {
+                    nextRewriteModelId = profile.rewriteModels.first().id
+                }
+            }
+
+            cfg.copy(
+                providers = nextProviders,
+                activeVoiceProviderId = nextVoiceProviderId,
+                activeVoiceModelId = nextVoiceModelId,
+                activeRewriteProviderId = nextRewriteProviderId,
+                activeRewriteModelId = nextRewriteModelId,
+            )
+        }
+        refreshKeyStatesAsync()
+    }
+
+    fun removeProvider(providerId: String) {
+        if (ApiProviderProfile.isBuiltInId(providerId)) return
+        update { cfg ->
+            val remaining = cfg.providers.filterNot { it.id == providerId }
+                .ifEmpty { listOf(ApiProviderProfile.defaultGeminiProfile()) }
+            val fallback = remaining.first()
+            cfg.copy(
+                providers = remaining,
+                activeVoiceProviderId = if (cfg.activeVoiceProviderId == providerId) fallback.id else cfg.activeVoiceProviderId,
+                activeVoiceModelId = if (cfg.activeVoiceProviderId == providerId) {
+                    fallback.voiceModels.firstOrNull()?.id.orEmpty()
+                } else {
+                    cfg.activeVoiceModelId
+                },
+                activeRewriteProviderId = if (cfg.activeRewriteProviderId == providerId) fallback.id else cfg.activeRewriteProviderId,
+                activeRewriteModelId = if (cfg.activeRewriteProviderId == providerId) {
+                    fallback.rewriteModels.firstOrNull()?.id.orEmpty()
+                } else {
+                    cfg.activeRewriteModelId
+                },
+            )
+        }
+        removeProviderKey(providerId)
+        refreshKeyStatesAsync()
+    }
+
+    fun saveProviderKey(
+        providerId: String,
+        rawKey: String,
+        onDone: (Boolean) -> Unit = {},
+    ) {
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) {
+            onDone(false)
+            return
+        }
+        secretExecutor.execute {
+            val ok = secretStore.saveProviderKey(providerId, trimmed)
+            if (ok) {
+                _secretSaveError.value = null
+                _decryptFailedProviders.value = _decryptFailedProviders.value - providerId
+                _providerHasKey.value = _providerHasKey.value + (providerId to true)
+            } else {
+                _secretSaveError.value = "Could not save API key to Android Keystore. Please try again."
+            }
+            onDone(ok)
+        }
+    }
+
+    fun removeProviderKey(providerId: String) {
+        secretExecutor.execute {
+            val ok = secretStore.removeProviderKey(providerId)
+            if (ok) {
+                _decryptFailedProviders.value = _decryptFailedProviders.value - providerId
+                val stillPresent = _settings.value.providers.any { it.id == providerId }
+                _providerHasKey.value = if (stillPresent) {
+                    _providerHasKey.value + (providerId to false)
+                } else {
+                    _providerHasKey.value - providerId
+                }
+            }
+        }
+    }
+
+    fun clearSecretSaveError() {
+        _secretSaveError.value = null
+    }
+
+    fun getProviderKey(providerId: String): String {
+        return secretStore.getProviderKey(providerId)
+    }
+
+    fun hasProviderKey(providerId: String): Boolean {
+        return _providerHasKey.value[providerId] == true
+    }
+
+    private fun refreshKeyStatesAsync() {
+        secretExecutor.execute {
+            refreshKeyStatesOnExecutor(_settings.value.providers)
+        }
+    }
+
+    private fun refreshKeyStatesOnExecutor(providers: List<ApiProviderProfile>) {
+        val hasMap = mutableMapOf<String, Boolean>()
+        val failedSet = mutableSetOf<String>()
+        for (p in providers) {
+            if (p.type == ApiProviderType.LOCAL_ON_DEVICE) {
+                hasMap[p.id] = false
+                continue
+            }
+            when (secretStore.readProviderKey(p.id)) {
+                is SecretReadResult.Found -> hasMap[p.id] = true
+                SecretReadResult.Missing -> hasMap[p.id] = false
+                SecretReadResult.DecryptFailed -> {
+                    hasMap[p.id] = false
+                    failedSet.add(p.id)
+                }
+            }
+        }
+        _providerHasKey.value = hasMap
+        _decryptFailedProviders.value = failedSet
     }
 
     private fun load(): AppSettings {
-        val transcriberFormat = parseEnum(
-            prefs.getString(K_TRANSCRIBER_FORMAT, null),
-            ApiProviderFormat.OPENAI_COMPATIBLE,
-        )
-        val rewriteFormat = parseEnum(
-            prefs.getString(K_REWRITE_FORMAT, null),
-            ApiProviderFormat.OPENAI_COMPATIBLE,
-        )
-        val themeMode = parseEnum(
-            prefs.getString(K_THEME_MODE, null),
-            ThemeMode.SYSTEM_ADAPTIVE,
-        )
+        val rawProviders = prefs.getString(K_PROVIDERS_JSON, null)
+        var providers = if (!rawProviders.isNullOrBlank()) {
+            runCatching {
+                val arr = JSONArray(rawProviders)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(ApiProviderProfile.fromJson(it)) }
+                    }
+                }
+            }.getOrNull().orEmpty()
+        } else {
+            emptyList()
+        }.ifEmpty { ApiProviderProfile.defaultBuiltInProviders() }
 
-        val tSecret = when (val res = secretStore.readSecret(ApiSecretStore.KEY_TRANSCRIBER)) {
-            is SecretReadResult.Found -> {
-                _transcriberDecryptFailed.value = false
-                res.value
-            }
-            SecretReadResult.DecryptFailed -> {
-                _transcriberDecryptFailed.value = true
-                ""
-            }
-            SecretReadResult.Missing -> {
-                _transcriberDecryptFailed.value = false
-                ""
-            }
-        }
-        val rSecret = when (val res = secretStore.readSecret(ApiSecretStore.KEY_REWRITE)) {
-            is SecretReadResult.Found -> {
-                _rewriteDecryptFailed.value = false
-                res.value
-            }
-            SecretReadResult.DecryptFailed -> {
-                _rewriteDecryptFailed.value = true
-                ""
-            }
-            SecretReadResult.Missing -> {
-                _rewriteDecryptFailed.value = false
-                ""
-            }
+        // Always keep built-in providers present and refresh Local catalog without wiping fetched models.
+        val builtIns = ApiProviderProfile.defaultBuiltInProviders()
+        val existingIds = providers.map { it.id }.toSet()
+        val missing = builtIns.filter { it.id !in existingIds }
+        val localFresh = ApiProviderProfile.defaultLocalProfile()
+        if (missing.isNotEmpty() || providers.any { it.id == ApiProviderProfile.LOCAL_PROVIDER_ID }) {
+            providers = providers.map { p ->
+                if (p.id == ApiProviderProfile.LOCAL_PROVIDER_ID) localFresh else p
+            } + missing
         }
 
-        lastSavedTranscriberKey = tSecret
-        lastSavedRewriteKey = rSecret
+        val voiceProviderId = prefs.getString(K_ACTIVE_VOICE_PROVIDER, ApiProviderProfile.DEFAULT_GEMINI_ID)
+            ?: ApiProviderProfile.DEFAULT_GEMINI_ID
+        val voiceModelId = prefs.getString(K_ACTIVE_VOICE_MODEL, ApiProviderProfile.DEFAULT_VOICE_MODEL_ID)
+            ?.ifBlank { ApiProviderProfile.DEFAULT_VOICE_MODEL_ID }
+            ?: ApiProviderProfile.DEFAULT_VOICE_MODEL_ID
+        val rewriteProviderId = prefs.getString(K_ACTIVE_REWRITE_PROVIDER, voiceProviderId)
+            ?: voiceProviderId
+        val rewriteModelId = prefs.getString(K_ACTIVE_REWRITE_MODEL, ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID)
+            ?.ifBlank { ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID }
+            ?: ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID
+        val defaultUseDiff = rewriteProviderId != voiceProviderId
+
+        val themeMode = parseEnum(prefs.getString(K_THEME_MODE, null), ThemeMode.SYSTEM_ADAPTIVE)
 
         return AppSettings(
-            transcriberFormat = transcriberFormat,
-            transcriberBaseUrl = prefs.getString(
-                K_TRANSCRIBER_URL,
-                "https://api.groq.com/openai/v1",
-            ) ?: "https://api.groq.com/openai/v1",
-            transcriberModel = prefs.getString(
-                K_TRANSCRIBER_MODEL,
-                "whisper-large-v3-turbo",
-            ) ?: "whisper-large-v3-turbo",
-            transcriberApiKey = tSecret,
-            rewriteFormat = rewriteFormat,
-            rewriteBaseUrl = prefs.getString(
-                K_REWRITE_URL,
-                "https://api.groq.com/openai/v1",
-            ) ?: "https://api.groq.com/openai/v1",
-            rewriteModel = prefs.getString(
-                K_REWRITE_MODEL,
-                "llama-3.1-8b-instant",
-            ) ?: "llama-3.1-8b-instant",
-            rewriteApiKey = rSecret,
+            providers = providers,
+            activeVoiceProviderId = voiceProviderId,
+            activeVoiceModelId = voiceModelId,
+            activeRewriteProviderId = rewriteProviderId,
+            activeRewriteModelId = rewriteModelId,
+            useDifferentRewriteProvider = prefs.getBoolean(K_USE_DIFF_REWRITE_PROVIDER, defaultUseDiff),
             clearSentenceRewrite = prefs.getBoolean(K_CLEAR_REWRITE, true),
-            preferLiveStreaming = prefs.getBoolean(K_PREFER_STREAMING, true),
             defaultRingtoneUri = prefs.getString(K_RINGTONE_URI, null),
             defaultRingtoneTitle = prefs.getString(K_RINGTONE_TITLE, "Default Alarm") ?: "Default Alarm",
             ringOnSilent = prefs.getBoolean(K_RING_ON_SILENT, true),
@@ -138,15 +323,15 @@ class SettingsRepository(context: Context) {
     }
 
     private fun save(s: AppSettings) {
+        val arr = JSONArray(s.providers.map { it.toJson() })
         prefs.edit()
-            .putString(K_TRANSCRIBER_FORMAT, s.transcriberFormat.name)
-            .putString(K_TRANSCRIBER_URL, s.transcriberBaseUrl.trim())
-            .putString(K_TRANSCRIBER_MODEL, s.transcriberModel.trim())
-            .putString(K_REWRITE_FORMAT, s.rewriteFormat.name)
-            .putString(K_REWRITE_URL, s.rewriteBaseUrl.trim())
-            .putString(K_REWRITE_MODEL, s.rewriteModel.trim())
+            .putString(K_PROVIDERS_JSON, arr.toString())
+            .putString(K_ACTIVE_VOICE_PROVIDER, s.activeVoiceProviderId)
+            .putString(K_ACTIVE_VOICE_MODEL, s.activeVoiceModelId)
+            .putString(K_ACTIVE_REWRITE_PROVIDER, s.activeRewriteProviderId)
+            .putString(K_ACTIVE_REWRITE_MODEL, s.activeRewriteModelId)
+            .putBoolean(K_USE_DIFF_REWRITE_PROVIDER, s.useDifferentRewriteProvider)
             .putBoolean(K_CLEAR_REWRITE, s.clearSentenceRewrite)
-            .putBoolean(K_PREFER_STREAMING, s.preferLiveStreaming)
             .putString(K_RINGTONE_URI, s.defaultRingtoneUri)
             .putString(K_RINGTONE_TITLE, s.defaultRingtoneTitle)
             .putBoolean(K_RING_ON_SILENT, s.ringOnSilent)
@@ -154,38 +339,6 @@ class SettingsRepository(context: Context) {
             .putBoolean(K_SPEAK_CONFIRMATIONS, s.speakConfirmations)
             .putString(K_THEME_MODE, s.themeMode.name)
             .apply()
-
-        val nextT = s.transcriberApiKey.trim()
-        if (nextT != lastSavedTranscriberKey && !(nextT.isEmpty() && _transcriberDecryptFailed.value)) {
-            val prevT = lastSavedTranscriberKey
-            lastSavedTranscriberKey = nextT
-            if (nextT.isNotEmpty()) _transcriberDecryptFailed.value = false
-            secretExecutor.execute {
-                val ok = secretStore.putSecret(ApiSecretStore.KEY_TRANSCRIBER, nextT)
-                if (ok) {
-                    _secretSaveError.value = null
-                } else {
-                    lastSavedTranscriberKey = prevT
-                    _secretSaveError.value = "Could not save API key to Android Keystore. Please try again."
-                }
-            }
-        }
-
-        val nextR = s.rewriteApiKey.trim()
-        if (nextR != lastSavedRewriteKey && !(nextR.isEmpty() && _rewriteDecryptFailed.value)) {
-            val prevR = lastSavedRewriteKey
-            lastSavedRewriteKey = nextR
-            if (nextR.isNotEmpty()) _rewriteDecryptFailed.value = false
-            secretExecutor.execute {
-                val ok = secretStore.putSecret(ApiSecretStore.KEY_REWRITE, nextR)
-                if (ok) {
-                    _secretSaveError.value = null
-                } else {
-                    lastSavedRewriteKey = prevR
-                    _secretSaveError.value = "Could not save API key to Android Keystore. Please try again."
-                }
-            }
-        }
     }
 
     private inline fun <reified T : Enum<T>> parseEnum(raw: String?, fallback: T): T {
@@ -195,14 +348,13 @@ class SettingsRepository(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "remind_settings"
-        private const val K_TRANSCRIBER_FORMAT = "transcriber_format"
-        private const val K_TRANSCRIBER_URL = "transcriber_url"
-        private const val K_TRANSCRIBER_MODEL = "transcriber_model"
-        private const val K_REWRITE_FORMAT = "rewrite_format"
-        private const val K_REWRITE_URL = "rewrite_url"
-        private const val K_REWRITE_MODEL = "rewrite_model"
+        private const val K_PROVIDERS_JSON = "providers_json"
+        private const val K_ACTIVE_VOICE_PROVIDER = "active_voice_provider"
+        private const val K_ACTIVE_VOICE_MODEL = "active_voice_model"
+        private const val K_ACTIVE_REWRITE_PROVIDER = "active_rewrite_provider"
+        private const val K_ACTIVE_REWRITE_MODEL = "active_rewrite_model"
+        private const val K_USE_DIFF_REWRITE_PROVIDER = "use_different_rewrite_provider"
         private const val K_CLEAR_REWRITE = "clear_rewrite"
-        private const val K_PREFER_STREAMING = "prefer_streaming"
         private const val K_RINGTONE_URI = "ringtone_uri"
         private const val K_RINGTONE_TITLE = "ringtone_title"
         private const val K_RING_ON_SILENT = "ring_on_silent"

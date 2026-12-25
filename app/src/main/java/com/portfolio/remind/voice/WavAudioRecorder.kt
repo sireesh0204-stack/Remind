@@ -17,6 +17,7 @@ import kotlin.math.sqrt
 class WavAudioRecorder {
 
     private val recording = AtomicBoolean(false)
+    @Volatile
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
     private val pcmBuffer = ByteArrayOutputStream()
@@ -25,6 +26,7 @@ class WavAudioRecorder {
     fun start(
         onRmsNormalized: (Float) -> Unit,
         onMaxDurationReached: (() -> Unit)? = null,
+        onPcmChunk: ((ByteArray, Int) -> Unit)? = null,
     ): Boolean {
         if (recording.get()) return true
         val minBytes = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_ENCODING)
@@ -66,6 +68,7 @@ class WavAudioRecorder {
                         pcmBuffer.write(chunk, 0, toWrite)
                     }
                     totalBytes += toWrite
+                    onPcmChunk?.invoke(chunk, toWrite)
                     onRmsNormalized(computeNormalizedRms(chunk, toWrite))
                     if (totalBytes >= MAX_PCM_BYTES) {
                         recording.set(false)
@@ -84,6 +87,10 @@ class WavAudioRecorder {
     fun stopAndBuildWav(): ByteArray {
         recording.set(false)
         try {
+            audioRecord?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
             captureThread?.join(600L)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
@@ -101,6 +108,10 @@ class WavAudioRecorder {
 
     fun cancel() {
         recording.set(false)
+        try {
+            audioRecord?.stop()
+        } catch (_: Throwable) {
+        }
         try {
             captureThread?.join(400L)
         } catch (_: InterruptedException) {

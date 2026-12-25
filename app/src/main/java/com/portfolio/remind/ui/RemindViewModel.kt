@@ -5,18 +5,21 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.portfolio.remind.RemindApplication
 import com.portfolio.remind.alarm.AlarmRingingService
-import com.portfolio.remind.domain.CloudVoicePipeline
 import com.portfolio.remind.domain.LocalTimeParser
+import com.portfolio.remind.domain.ModelDiscoveryService
+import com.portfolio.remind.model.ApiProviderProfile
 import com.portfolio.remind.model.AppSettings
 import com.portfolio.remind.model.CaptureSource
-import com.portfolio.remind.model.ConnectionTestResult
 import com.portfolio.remind.model.ReminderItem
 import com.portfolio.remind.model.ReminderStatus
+import com.portfolio.remind.model.VoiceTransport
+import com.portfolio.remind.voice.GeminiLiveTranscribeEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class ReminderFilter(val label: String) {
     ALL("All"),
@@ -39,11 +42,12 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     private val reminderRepo = app.reminderRepository
     private val settingsRepo = app.settingsRepository
     private val scheduler = app.alarmScheduler
+    private val discoveryService = ModelDiscoveryService(app.httpClient)
 
     val reminders: StateFlow<List<ReminderItem>> = reminderRepo.reminders
     val settings: StateFlow<AppSettings> = settingsRepo.settings
-    val transcriberDecryptFailed: StateFlow<Boolean> = settingsRepo.transcriberDecryptFailed
-    val rewriteDecryptFailed: StateFlow<Boolean> = settingsRepo.rewriteDecryptFailed
+    val providerHasKey: StateFlow<Map<String, Boolean>> = settingsRepo.providerHasKey
+    val decryptFailedProviders: StateFlow<Set<String>> = settingsRepo.decryptFailedProviders
     val secretSaveError: StateFlow<String?> = settingsRepo.secretSaveError
 
     private val _filter = MutableStateFlow(ReminderFilter.ALL)
@@ -52,17 +56,11 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
     private val _navState = MutableStateFlow(RemindUiNavState())
     val navState: StateFlow<RemindUiNavState> = _navState.asStateFlow()
 
-    private val _transcriberTest = MutableStateFlow<ConnectionTestResult?>(null)
-    val transcriberTest: StateFlow<ConnectionTestResult?> = _transcriberTest.asStateFlow()
+    private val _busyProviderId = MutableStateFlow<String?>(null)
+    val busyProviderId: StateFlow<String?> = _busyProviderId.asStateFlow()
 
-    private val _rewriteTest = MutableStateFlow<ConnectionTestResult?>(null)
-    val rewriteTest: StateFlow<ConnectionTestResult?> = _rewriteTest.asStateFlow()
-
-    private val _testingTranscriber = MutableStateFlow(false)
-    val testingTranscriber: StateFlow<Boolean> = _testingTranscriber.asStateFlow()
-
-    private val _testingRewrite = MutableStateFlow(false)
-    val testingRewrite: StateFlow<Boolean> = _testingRewrite.asStateFlow()
+    private val _providerStatusBanner = MutableStateFlow<Pair<String, Boolean>?>(null)
+    val providerStatusBanner: StateFlow<Pair<String, Boolean>?> = _providerStatusBanner.asStateFlow()
 
     fun setFilter(filter: ReminderFilter) {
         _filter.value = filter
@@ -209,33 +207,146 @@ class RemindViewModel(application: Application) : AndroidViewModel(application) 
         settingsRepo.update(transform)
     }
 
-    fun clearTranscriberKey() {
-        settingsRepo.clearTranscriberKey()
+    fun selectVoiceModel(providerId: String, modelId: String) {
+        settingsRepo.selectActiveVoiceModel(providerId, modelId)
     }
 
-    fun clearRewriteKey() {
-        settingsRepo.clearRewriteKey()
+    fun selectRewriteModel(providerId: String, modelId: String) {
+        settingsRepo.selectActiveRewriteModel(providerId, modelId)
     }
 
-    fun testTranscriberConnection() {
-        if (_testingTranscriber.value) return
-        _testingTranscriber.value = true
-        _transcriberTest.value = null
-        val snapshot = settingsRepo.current
+    fun setUseDifferentRewriteProvider(enabled: Boolean) {
+        settingsRepo.setUseDifferentRewriteProvider(enabled)
+    }
+
+    fun upsertProvider(profile: ApiProviderProfile, selectAsActive: Boolean = false) {
+        settingsRepo.upsertProvider(profile, selectAsActive)
+    }
+
+    fun removeProvider(providerId: String) {
+        if (_busyProviderId.value != null) return
+        settingsRepo.removeProvider(providerId)
+    }
+
+    fun clearProviderKey(providerId: String) {
+        settingsRepo.removeProviderKey(providerId)
+        _providerStatusBanner.value = "API key cleared." to false
+    }
+
+    fun saveKeyAndFetchModels(
+        profile: ApiProviderProfile,
+        rawKey: String,
+        forVoice: Boolean,
+    ) {
+        if (_busyProviderId.value != null) return
+        val entered = rawKey.trim()
+        _busyProviderId.value = profile.id
+        _providerStatusBanner.value = null
+
         viewModelScope.launch {
-            _transcriberTest.value = CloudVoicePipeline.testTranscriberConnection(snapshot)
-            _testingTranscriber.value = false
+            if (entered.isNotEmpty()) {
+                val saveResult = withContext(Dispatchers.IO) {
+                    val saved = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                    settingsRepo.saveProviderKey(profile.id, entered) { ok -> saved.complete(ok) }
+                    saved.await()
+                }
+                if (!saveResult) {
+                    _busyProviderId.value = null
+                    _providerStatusBanner.value = "${profile.name}: Failed to store key securely." to true
+                    return@launch
+                }
+            }
+
+            val keyToUse = entered.ifEmpty {
+                withContext(Dispatchers.IO) { settingsRepo.getProviderKey(profile.id) }
+            }
+            if (keyToUse.isBlank()) {
+                _busyProviderId.value = null
+                _providerStatusBanner.value = "Enter an API key for ${profile.name} first." to true
+                return@launch
+            }
+
+            val result = discoveryService.discoverModels(profile, keyToUse)
+            _busyProviderId.value = null
+            result.onSuccess { discovered ->
+                val latestProfile = settingsRepo.current.providers.firstOrNull { it.id == profile.id }
+                    ?: return@onSuccess
+                val mergedVoice = discovered.voiceModels.ifEmpty { latestProfile.voiceModels }
+                val mergedRewrite = discovered.rewriteModels.ifEmpty { latestProfile.rewriteModels }
+                val updated = latestProfile.copy(
+                    voiceModels = mergedVoice,
+                    rewriteModels = mergedRewrite,
+                    allModels = discovered.allModels.ifEmpty { latestProfile.allModels },
+                    lastFetchedEpochMs = System.currentTimeMillis(),
+                )
+                settingsRepo.upsertProvider(updated, selectAsActive = false)
+                val cfg = settingsRepo.current
+                if (forVoice && mergedVoice.isNotEmpty() &&
+                    (cfg.activeVoiceProviderId != profile.id || mergedVoice.none { it.id == cfg.activeVoiceModelId })
+                ) {
+                    val defaultId = if (profile.id == ApiProviderProfile.DEFAULT_GEMINI_ID &&
+                        mergedVoice.any { it.id == ApiProviderProfile.DEFAULT_VOICE_MODEL_ID }
+                    ) {
+                        ApiProviderProfile.DEFAULT_VOICE_MODEL_ID
+                    } else {
+                        mergedVoice.first().id
+                    }
+                    settingsRepo.selectActiveVoiceModel(profile.id, defaultId)
+                }
+                if (!forVoice && mergedRewrite.isNotEmpty() &&
+                    (cfg.activeRewriteProviderId != profile.id || mergedRewrite.none { it.id == cfg.activeRewriteModelId })
+                ) {
+                    val defaultId = if (profile.id == ApiProviderProfile.DEFAULT_GEMINI_ID &&
+                        mergedRewrite.any { it.id == ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID }
+                    ) {
+                        ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID
+                    } else {
+                        mergedRewrite.first().id
+                    }
+                    settingsRepo.selectActiveRewriteModel(profile.id, defaultId)
+                }
+                _providerStatusBanner.value =
+                    "${profile.name}: Key saved. ${mergedVoice.size} voice & ${mergedRewrite.size} rewrite models ready." to false
+            }.onFailure { err ->
+                _providerStatusBanner.value = "${profile.name}: ${err.message ?: "Fetch failed"}" to true
+            }
         }
     }
 
-    fun testRewriteConnection() {
-        if (_testingRewrite.value) return
-        _testingRewrite.value = true
-        _rewriteTest.value = null
-        val snapshot = settingsRepo.current
+    fun testGeminiLiveHandshake(profile: ApiProviderProfile) {
+        if (_busyProviderId.value != null) return
+        _busyProviderId.value = profile.id
+        _providerStatusBanner.value = null
+        val cfg = settingsRepo.current
         viewModelScope.launch {
-            _rewriteTest.value = CloudVoicePipeline.testRewriteConnection(snapshot)
-            _testingRewrite.value = false
+            val key = withContext(Dispatchers.IO) { settingsRepo.getProviderKey(profile.id) }
+            if (key.isBlank()) {
+                _busyProviderId.value = null
+                _providerStatusBanner.value = "Save your ${profile.name} API key first." to true
+                return@launch
+            }
+            val modelId = if (cfg.activeVoiceProviderId == profile.id &&
+                (cfg.activeVoiceModel()?.voiceTransport == VoiceTransport.GEMINI_LIVE_WS ||
+                    cfg.activeVoiceModelId.lowercase().contains("live"))
+            ) {
+                cfg.activeVoiceModelId
+            } else {
+                ApiProviderProfile.DEFAULT_VOICE_MODEL_ID
+            }
+            val res = GeminiLiveTranscribeEngine.testLiveHandshake(
+                client = app.httpClient,
+                baseUrl = profile.normalizedBaseUrl(),
+                apiKey = key,
+                modelId = modelId,
+            )
+            _busyProviderId.value = null
+            res.onSuccess { _providerStatusBanner.value = it to false }
+                .onFailure { _providerStatusBanner.value = (it.message ?: "Live WS handshake failed") to true }
         }
+    }
+
+    fun dismissProviderBanner() {
+        _providerStatusBanner.value = null
+        settingsRepo.clearSecretSaveError()
     }
 }

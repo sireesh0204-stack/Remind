@@ -15,6 +15,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.portfolio.remind.MainActivity
 import com.portfolio.remind.RemindApplication
+import com.portfolio.remind.domain.CaptureStrategy
+import com.portfolio.remind.domain.CloudVoicePipeline
 import com.portfolio.remind.domain.LocalTimeParser
 import com.portfolio.remind.domain.VoiceCaptureOrchestrator
 import com.portfolio.remind.model.CaptureSource
@@ -22,6 +24,7 @@ import com.portfolio.remind.model.ParsedReminderResult
 import com.portfolio.remind.model.ReminderItem
 import com.portfolio.remind.model.ReminderStatus
 import com.portfolio.remind.ui.theme.RemindTheme
+import com.portfolio.remind.voice.GeminiLiveTranscribeEngine
 import com.portfolio.remind.voice.LocalVoiceSpeaker
 import com.portfolio.remind.voice.OnDeviceStreamingRecognizer
 import com.portfolio.remind.voice.WavAudioRecorder
@@ -36,11 +39,14 @@ class VoiceOverlayActivity : ComponentActivity() {
     private var uiState by mutableStateOf<VoiceOverlayState>(VoiceOverlayState.RequestingPermission)
     private var streamingRecognizer: OnDeviceStreamingRecognizer? = null
     private var wavRecorder: WavAudioRecorder? = null
+    private var liveEngine: GeminiLiveTranscribeEngine? = null
     private var voiceSpeaker: LocalVoiceSpeaker? = null
+    private var activeStrategy: CaptureStrategy = CaptureStrategy.OFFLINE_LOCAL_STREAM
     private var activeMode: CaptureSource = CaptureSource.OFFLINE_LOCAL
     private var latestPartial: String = ""
     private var isProcessing = false
-    private var forceStreamingOnNextRetry = false
+    private var isPreparingCapture = false
+    private var forceOfflineStreamingOnNextRetry = false
     private val sessionCounter = AtomicInteger(0)
 
     private val micPermissionLauncher = registerForActivityResult(
@@ -106,56 +112,180 @@ class VoiceOverlayActivity : ComponentActivity() {
         val app = application as RemindApplication
         val settings = app.settingsRepository.current
         val online = VoiceCaptureOrchestrator.isOnline(this)
-        val forceStreaming = forceStreamingOnNextRetry
-        forceStreamingOnNextRetry = false
+        val voiceProvider = settings.activeVoiceProvider()
+        val rewriteProvider = settings.effectiveRewriteProvider()
 
-        activeMode = if (forceStreaming) {
-            if (online) CaptureSource.HYBRID_STREAM_REWRITE else CaptureSource.OFFLINE_LOCAL
-        } else {
-            VoiceCaptureOrchestrator.decideMode(settings, online)
-        }
-        val label = VoiceCaptureOrchestrator.modeLabel(activeMode)
-        latestPartial = ""
+        val forceOffline = forceOfflineStreamingOnNextRetry
+        forceOfflineStreamingOnNextRetry = false
 
-        if (activeMode == CaptureSource.CLOUD_API) {
-            val recorder = WavAudioRecorder()
-            wavRecorder = recorder
-            val ok = recorder.start(
-                onRmsNormalized = { rms ->
-                    runOnUiThread {
-                        if (sessionId != sessionCounter.get()) return@runOnUiThread
-                        val cur = uiState
-                        if (cur is VoiceOverlayState.Listening) {
-                            uiState = cur.copy(rmsLevel = rms)
-                        }
-                    }
-                },
-                onMaxDurationReached = {
-                    runOnUiThread {
-                        if (sessionId == sessionCounter.get() && !isProcessing) {
-                            stopCaptureAndProcess()
-                        }
-                    }
-                },
-            )
-            if (!ok) {
-                wavRecorder = null
-                startStreamingFallback(sessionId, preferOffline = true)
-                return
+        isPreparingCapture = true
+        lifecycleScope.launch {
+            val (voiceKey, rewriteKey) = withContext(Dispatchers.IO) {
+                val vk = voiceProvider?.let { app.settingsRepository.getProviderKey(it.id) }.orEmpty()
+                val rk = rewriteProvider?.let { app.settingsRepository.getProviderKey(it.id) }.orEmpty()
+                vk to rk
             }
-            uiState = VoiceOverlayState.Listening(
-                modeLabel = label,
-                partialText = "Recording... tap Stop & Send when done",
-                rmsLevel = 0.25f,
-                isCloudWavMode = true,
+            if (sessionId != sessionCounter.get() || isFinishing || isDestroyed) {
+                isPreparingCapture = false
+                return@launch
+            }
+            isPreparingCapture = false
+            startCaptureWithKeys(
+                sessionId = sessionId,
+                settings = settings,
+                online = online,
+                voiceProvider = voiceProvider,
+                voiceKey = voiceKey,
+                rewriteKey = rewriteKey,
+                forceOffline = forceOffline,
             )
-        } else {
-            startStreamingFallback(sessionId, preferOffline = !online || activeMode == CaptureSource.OFFLINE_LOCAL)
         }
     }
 
-    private fun startStreamingFallback(sessionId: Int, preferOffline: Boolean) {
-        val label = VoiceCaptureOrchestrator.modeLabel(activeMode)
+    private fun startCaptureWithKeys(
+        sessionId: Int,
+        settings: com.portfolio.remind.model.AppSettings,
+        online: Boolean,
+        voiceProvider: com.portfolio.remind.model.ApiProviderProfile?,
+        voiceKey: String,
+        rewriteKey: String,
+        forceOffline: Boolean,
+    ) {
+        val app = application as RemindApplication
+        activeStrategy = if (forceOffline) {
+            CaptureStrategy.OFFLINE_LOCAL_STREAM
+        } else {
+            VoiceCaptureOrchestrator.decideStrategy(settings, voiceKey, online)
+        }
+        activeMode = VoiceCaptureOrchestrator.decideCaptureSource(activeStrategy, settings, rewriteKey, online)
+        val label = VoiceCaptureOrchestrator.strategyLabel(activeStrategy, settings.activeVoiceModelId)
+        latestPartial = ""
+
+        when (activeStrategy) {
+            CaptureStrategy.GEMINI_LIVE_WS -> {
+                if (voiceProvider == null || voiceKey.isBlank()) {
+                    startStreamingFallback(sessionId, label = "Offline Local", preferOffline = !online)
+                    return
+                }
+                val engine = GeminiLiveTranscribeEngine(
+                    client = app.httpClient,
+                    baseUrl = voiceProvider.normalizedBaseUrl(),
+                    apiKey = voiceKey,
+                    modelId = settings.activeVoiceModelId,
+                )
+                liveEngine = engine
+                engine.start(
+                    onLiveText = { text ->
+                        if (sessionId != sessionCounter.get()) return@start
+                        latestPartial = text
+                        runOnUiThread {
+                            if (sessionId != sessionCounter.get()) return@runOnUiThread
+                            val cur = uiState
+                            if (cur is VoiceOverlayState.Listening) {
+                                uiState = cur.copy(partialText = text)
+                            }
+                        }
+                    },
+                    onError = { message ->
+                        if (sessionId != sessionCounter.get()) return@start
+                        runOnUiThread {
+                            if (sessionId != sessionCounter.get() || isProcessing) return@runOnUiThread
+                            stopActiveCapture()
+                            if (latestPartial.isNotBlank()) {
+                                handleFinalTranscript(sessionId, latestPartial)
+                            } else {
+                                forceOfflineStreamingOnNextRetry = true
+                                uiState = VoiceOverlayState.Error("$message Tap Try Again for offline speech.")
+                            }
+                        }
+                    },
+                )
+
+                val recorder = WavAudioRecorder()
+                wavRecorder = recorder
+                val ok = recorder.start(
+                    onRmsNormalized = { rms ->
+                        runOnUiThread {
+                            if (sessionId != sessionCounter.get()) return@runOnUiThread
+                            val cur = uiState
+                            if (cur is VoiceOverlayState.Listening) {
+                                uiState = cur.copy(rmsLevel = rms)
+                            }
+                        }
+                    },
+                    onMaxDurationReached = {
+                        runOnUiThread {
+                            if (sessionId == sessionCounter.get() && !isProcessing) {
+                                stopCaptureAndProcess()
+                            }
+                        }
+                    },
+                    onPcmChunk = { chunk, len ->
+                        if (sessionId == sessionCounter.get()) {
+                            engine.sendPcm16k(chunk, len)
+                        }
+                    },
+                )
+                if (!ok) {
+                    stopActiveCapture()
+                    activeStrategy = CaptureStrategy.OFFLINE_LOCAL_STREAM
+                    startStreamingFallback(sessionId, label = "Offline Local", preferOffline = true)
+                    return
+                }
+                uiState = VoiceOverlayState.Listening(
+                    modeLabel = label,
+                    partialText = "",
+                    rmsLevel = 0.2f,
+                    isCloudWavMode = false,
+                )
+            }
+
+            CaptureStrategy.CLOUD_WAV_REST -> {
+                val recorder = WavAudioRecorder()
+                wavRecorder = recorder
+                val ok = recorder.start(
+                    onRmsNormalized = { rms ->
+                        runOnUiThread {
+                            if (sessionId != sessionCounter.get()) return@runOnUiThread
+                            val cur = uiState
+                            if (cur is VoiceOverlayState.Listening) {
+                                uiState = cur.copy(rmsLevel = rms)
+                            }
+                        }
+                    },
+                    onMaxDurationReached = {
+                        runOnUiThread {
+                            if (sessionId == sessionCounter.get() && !isProcessing) {
+                                stopCaptureAndProcess()
+                            }
+                        }
+                    },
+                )
+                if (!ok) {
+                    wavRecorder = null
+                    activeStrategy = CaptureStrategy.OFFLINE_LOCAL_STREAM
+                    startStreamingFallback(sessionId, label = "Offline Local", preferOffline = true)
+                    return
+                }
+                uiState = VoiceOverlayState.Listening(
+                    modeLabel = label,
+                    partialText = "Recording... tap Stop & Send when done",
+                    rmsLevel = 0.25f,
+                    isCloudWavMode = true,
+                )
+            }
+
+            CaptureStrategy.OFFLINE_LOCAL_STREAM -> {
+                startStreamingFallback(
+                    sessionId = sessionId,
+                    label = label,
+                    preferOffline = !online || activeMode == CaptureSource.OFFLINE_LOCAL,
+                )
+            }
+        }
+    }
+
+    private fun startStreamingFallback(sessionId: Int, label: String, preferOffline: Boolean) {
         uiState = VoiceOverlayState.Listening(
             modeLabel = label,
             partialText = "",
@@ -212,56 +342,146 @@ class VoiceOverlayActivity : ComponentActivity() {
 
     private fun stopCaptureAndProcess() {
         val sessionId = sessionCounter.get()
+        val app = application as RemindApplication
+
+        // Branch 1: Gemini Live WebSocket finish
+        val activeLive = liveEngine
+        if (activeLive != null) {
+            liveEngine = null
+            val recorder = wavRecorder
+            wavRecorder = null
+            isProcessing = true
+            uiState = VoiceOverlayState.Processing(
+                modeLabel = VoiceCaptureOrchestrator.strategyLabel(
+                    activeStrategy,
+                    app.settingsRepository.current.activeVoiceModelId,
+                ),
+                transcript = latestPartial,
+            )
+            app.appScope.launch {
+                try {
+                    withContext(Dispatchers.IO) { recorder?.cancel() }
+                    val finalText = activeLive.finishAndAwaitFinal(timeoutMs = 5_000L)
+                        .ifBlank { latestPartial.trim() }
+                    if (finalText.isBlank()) {
+                        withContext(Dispatchers.Main) {
+                            forceOfflineStreamingOnNextRetry = true
+                            if (sessionId == sessionCounter.get()) {
+                                isProcessing = false
+                                uiState = VoiceOverlayState.Error("No speech received. Tap Try Again for offline speech.")
+                            }
+                        }
+                        return@launch
+                    }
+                    processTranscriptInScope(app, sessionId, finalText)
+                } catch (t: Throwable) {
+                    val summary = t::class.simpleName ?: "Error"
+                    withContext(Dispatchers.Main) {
+                        forceOfflineStreamingOnNextRetry = true
+                        if (sessionId == sessionCounter.get()) {
+                            isProcessing = false
+                            uiState = VoiceOverlayState.Error("Live stream failed ($summary). Tap Try Again.")
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // Branch 2: Cloud WAV REST upload
         val recorder = wavRecorder
         if (recorder != null) {
             wavRecorder = null
             isProcessing = true
-            val app = application as RemindApplication
             val settings = app.settingsRepository.current
             val online = VoiceCaptureOrchestrator.isOnline(this)
-            val label = VoiceCaptureOrchestrator.modeLabel(activeMode)
-            uiState = VoiceOverlayState.Processing(label, "Transcribing your recording...")
+            uiState = VoiceOverlayState.Processing(
+                VoiceCaptureOrchestrator.strategyLabel(activeStrategy, settings.activeVoiceModelId),
+                "Transcribing your recording...",
+            )
 
-            // Process in appScope so Back/Close or rotation never drops the recorded note.
             app.appScope.launch {
                 try {
                     val wavBytes = withContext(Dispatchers.IO) { recorder.stopAndBuildWav() }
-                    val res = VoiceCaptureOrchestrator.processRecordedWav(
+                    if (!online) {
+                        withContext(Dispatchers.Main) {
+                            forceOfflineStreamingOnNextRetry = true
+                            if (sessionId == sessionCounter.get()) {
+                                isProcessing = false
+                                uiState = VoiceOverlayState.Error(
+                                    "Phone is offline. Tap Try Again for offline speech.",
+                                )
+                            }
+                        }
+                        return@launch
+                    }
+                    val voiceProvider = settings.activeVoiceProvider()
+                    val voiceKey = voiceProvider?.let { app.settingsRepository.getProviderKey(it.id) }.orEmpty()
+                    if (voiceProvider == null || voiceKey.isBlank()) {
+                        withContext(Dispatchers.Main) {
+                            forceOfflineStreamingOnNextRetry = true
+                            if (sessionId == sessionCounter.get()) {
+                                isProcessing = false
+                                uiState = VoiceOverlayState.Error(
+                                    "API key missing for transcription. Tap Try Again for offline speech.",
+                                )
+                            }
+                        }
+                        return@launch
+                    }
+                    val transcriptRes = CloudVoicePipeline.transcribeAudio(
                         wavBytes = wavBytes,
-                        settings = settings,
-                        isOnline = online,
+                        provider = voiceProvider,
+                        apiKey = voiceKey,
+                        modelId = settings.activeVoiceModelId,
                     )
-                    res.fold(
-                        onSuccess = { parsed ->
-                            val saved = saveParsedReminder(app, null, parsed)
-                            withContext(Dispatchers.Main) {
-                                if (sessionId == sessionCounter.get()) {
-                                    isProcessing = false
-                                    presentSavedResult(app, sessionId, saved, parsed.fallbackNote)
-                                }
+                    val rawText = transcriptRes.getOrElse { err ->
+                        val summary = err::class.simpleName ?: "Error"
+                        withContext(Dispatchers.Main) {
+                            forceOfflineStreamingOnNextRetry = true
+                            if (sessionId == sessionCounter.get()) {
+                                isProcessing = false
+                                uiState = VoiceOverlayState.Error(
+                                    "Cloud transcription failed ($summary). Tap Try Again for offline speech.",
+                                )
                             }
-                        },
-                        onFailure = { err ->
-                            val summary = err::class.simpleName ?: "Error"
-                            withContext(Dispatchers.Main) {
-                                forceStreamingOnNextRetry = true
-                                if (sessionId == sessionCounter.get()) {
-                                    isProcessing = false
-                                    uiState = VoiceOverlayState.Error(
-                                        "Cloud transcription failed ($summary). Tap Try Again to switch to live streaming.",
-                                    )
-                                }
+                        }
+                        return@launch
+                    }
+                    if (rawText.isBlank()) {
+                        withContext(Dispatchers.Main) {
+                            forceOfflineStreamingOnNextRetry = true
+                            if (sessionId == sessionCounter.get()) {
+                                isProcessing = false
+                                uiState = VoiceOverlayState.Error(
+                                    "No words were transcribed. Tap Try Again for offline speech.",
+                                )
                             }
-                        },
+                        }
+                        return@launch
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (sessionId == sessionCounter.get()) {
+                            uiState = VoiceOverlayState.Processing(
+                                VoiceCaptureOrchestrator.strategyLabel(activeStrategy, settings.activeVoiceModelId),
+                                rawText,
+                            )
+                        }
+                    }
+                    processTranscriptInScope(
+                        app = app,
+                        sessionId = sessionId,
+                        rawText = rawText,
+                        sourceOverride = CaptureSource.CLOUD_API,
                     )
                 } catch (t: Throwable) {
                     val summary = t::class.simpleName ?: "Error"
                     withContext(Dispatchers.Main) {
-                        forceStreamingOnNextRetry = true
+                        forceOfflineStreamingOnNextRetry = true
                         if (sessionId == sessionCounter.get()) {
                             isProcessing = false
                             uiState = VoiceOverlayState.Error(
-                                "Could not process audio ($summary). Tap Try Again to switch to live streaming.",
+                                "Could not process audio ($summary). Tap Try Again for offline speech.",
                             )
                         }
                     }
@@ -270,6 +490,7 @@ class VoiceOverlayActivity : ComponentActivity() {
             return
         }
 
+        // Branch 3: Android on-device streaming recognizer
         val recognizer = streamingRecognizer
         if (recognizer != null) {
             recognizer.stopListening()
@@ -289,53 +510,64 @@ class VoiceOverlayActivity : ComponentActivity() {
 
         val app = application as RemindApplication
         val settings = app.settingsRepository.current
-        val online = VoiceCaptureOrchestrator.isOnline(this)
-        val label = VoiceCaptureOrchestrator.modeLabel(activeMode)
-        val modeSnapshot = activeMode
-        uiState = VoiceOverlayState.Processing(label, rawText)
-
-        // Save MISSING_TIME draft immediately on appScope before cloud calls finish.
+        uiState = VoiceOverlayState.Processing(
+            VoiceCaptureOrchestrator.strategyLabel(activeStrategy, settings.activeVoiceModelId),
+            rawText,
+        )
         app.appScope.launch {
-            var draft: ReminderItem? = null
-            try {
-                draft = app.reminderRepository.insert(
-                    ReminderItem(
-                        rawTranscript = rawText,
-                        cleanText = rawText.trim(),
-                        status = ReminderStatus.MISSING_TIME,
-                        triggerAtMillis = null,
-                        ringtoneUri = settings.defaultRingtoneUri,
-                        ringtoneTitle = settings.defaultRingtoneTitle,
-                        captureSource = CaptureSource.OFFLINE_LOCAL,
-                    ),
-                )
-                val result = VoiceCaptureOrchestrator.processTranscript(
+            processTranscriptInScope(app, sessionId, rawText)
+        }
+    }
+
+    private suspend fun processTranscriptInScope(
+        app: RemindApplication,
+        sessionId: Int,
+        rawText: String,
+        sourceOverride: CaptureSource? = null,
+    ) {
+        val settings = app.settingsRepository.current
+        val online = VoiceCaptureOrchestrator.isOnline(app)
+        val rewriteKey = settings.effectiveRewriteProvider()?.let { app.settingsRepository.getProviderKey(it.id) }.orEmpty()
+        var draft: ReminderItem? = null
+        try {
+            draft = app.reminderRepository.insert(
+                ReminderItem(
                     rawTranscript = rawText,
-                    settings = settings,
-                    isOnline = online,
-                    source = modeSnapshot,
-                )
-                val saved = saveParsedReminder(app, draft, result)
-                withContext(Dispatchers.Main) {
-                    if (sessionId == sessionCounter.get()) {
-                        isProcessing = false
-                        presentSavedResult(app, sessionId, saved, result.fallbackNote)
-                    }
+                    cleanText = rawText.trim(),
+                    status = ReminderStatus.MISSING_TIME,
+                    triggerAtMillis = null,
+                    ringtoneUri = settings.defaultRingtoneUri,
+                    ringtoneTitle = settings.defaultRingtoneTitle,
+                    captureSource = CaptureSource.OFFLINE_LOCAL,
+                ),
+            )
+            val result = VoiceCaptureOrchestrator.processTranscript(
+                rawTranscript = rawText,
+                settings = settings,
+                rewriteApiKey = rewriteKey,
+                isOnline = online,
+                source = sourceOverride ?: activeMode,
+            )
+            val saved = saveParsedReminder(app, draft, result)
+            withContext(Dispatchers.Main) {
+                if (sessionId == sessionCounter.get()) {
+                    isProcessing = false
+                    presentSavedResult(app, sessionId, saved, result.fallbackNote)
                 }
-            } catch (_: Throwable) {
-                val fallbackDraft = draft
-                withContext(Dispatchers.Main) {
-                    if (sessionId == sessionCounter.get()) {
-                        isProcessing = false
-                        if (fallbackDraft != null) {
-                            uiState = VoiceOverlayState.MissingTime(
-                                reminderId = fallbackDraft.id,
-                                cleanText = fallbackDraft.cleanText,
-                                note = "Saved locally",
-                            )
-                        } else {
-                            uiState = VoiceOverlayState.Error("Could not save reminder. Please try again.")
-                        }
+            }
+        } catch (_: Throwable) {
+            val fallbackDraft = draft
+            withContext(Dispatchers.Main) {
+                if (sessionId == sessionCounter.get()) {
+                    isProcessing = false
+                    if (fallbackDraft != null) {
+                        uiState = VoiceOverlayState.MissingTime(
+                            reminderId = fallbackDraft.id,
+                            cleanText = fallbackDraft.cleanText,
+                            note = "Saved locally",
+                        )
+                    } else {
+                        uiState = VoiceOverlayState.Error("Could not save reminder. Please try again.")
                     }
                 }
             }
@@ -433,6 +665,14 @@ class VoiceOverlayActivity : ComponentActivity() {
         val sessionId = sessionCounter.get()
         val app = application as RemindApplication
         app.appScope.launch {
+            if (!LocalTimeParser.isValidFutureTrigger(triggerMillis)) {
+                withContext(Dispatchers.Main) {
+                    if (sessionId == sessionCounter.get() && !isFinishing && !isDestroyed) {
+                        uiState = VoiceOverlayState.Error("Selected time is in the past. Please choose a future time.")
+                    }
+                }
+                return@launch
+            }
             try {
                 val updated = app.reminderRepository.setAlarmTime(
                     id = reminderId,
@@ -476,10 +716,24 @@ class VoiceOverlayActivity : ComponentActivity() {
     }
 
     private fun stopActiveCapture() {
+        isPreparingCapture = false
         streamingRecognizer?.destroy()
         streamingRecognizer = null
+        liveEngine?.cancel()
+        liveEngine = null
         wavRecorder?.cancel()
         wavRecorder = null
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && !isProcessing &&
+            (isPreparingCapture || liveEngine != null || wavRecorder != null || streamingRecognizer != null)
+        ) {
+            sessionCounter.incrementAndGet()
+            stopActiveCapture()
+            finish()
+        }
     }
 
     override fun onDestroy() {

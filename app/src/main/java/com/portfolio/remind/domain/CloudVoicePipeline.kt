@@ -1,10 +1,9 @@
 package com.portfolio.remind.domain
 
 import android.util.Base64
-import com.portfolio.remind.model.ApiProviderFormat
-import com.portfolio.remind.model.AppSettings
+import com.portfolio.remind.model.ApiProviderProfile
+import com.portfolio.remind.model.ApiProviderType
 import com.portfolio.remind.model.CaptureSource
-import com.portfolio.remind.model.ConnectionTestResult
 import com.portfolio.remind.model.ParsedReminderResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -26,8 +25,8 @@ import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 /**
- * BYOK cloud pipeline supporting OpenAI/Groq-compatible and Gemini endpoints
- * for audio transcription and clear-sentence rewriting with time extraction.
+ * BYOK cloud pipeline supporting Gemini, OpenAI/Groq/Mistral/NVIDIA/OpenRouter-compatible,
+ * and Anthropic endpoints for audio transcription and clear-sentence rewriting.
  */
 object CloudVoicePipeline {
 
@@ -37,12 +36,31 @@ object CloudVoicePipeline {
 
     private class HttpStatusException(val code: Int) : RuntimeException("HTTP $code")
 
+    internal fun isSafeHeaderValue(value: String): Boolean =
+        value.isNotEmpty() && value.all { it.code in 0x20..0x7E }
+
     internal fun validateHttpsBaseUrl(rawUrl: String): String {
         val cleaned = rawUrl.trim().trimEnd('/')
         val uri = runCatching { URI(cleaned) }.getOrNull()
             ?: throw IllegalArgumentException("HTTPS base URL required")
         if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank()) {
             throw IllegalArgumentException("HTTPS base URL required")
+        }
+        if (uri.userInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
+            throw IllegalArgumentException("HTTPS base URL must not include credentials, query, or fragment")
+        }
+        val host = uri.host.lowercase().trim('[', ']')
+        if (host == "localhost" ||
+            host.endsWith(".localhost") ||
+            host == "0.0.0.0" ||
+            host == "::1" ||
+            host == "0:0:0:0:0:0:0:1" ||
+            host.startsWith("127.") ||
+            host.startsWith("169.254.") ||
+            host.contains("127.0.0.1") ||
+            host.contains("169.254.169.254")
+        ) {
+            throw IllegalArgumentException("HTTPS base URL host is not allowed")
         }
         return cleaned
     }
@@ -51,7 +69,7 @@ object CloudVoicePipeline {
         return URLEncoder.encode(segment.trim(), "UTF-8").replace("+", "%20")
     }
 
-    private fun safeErrorSummary(t: Throwable): String = when (t) {
+    internal fun safeErrorSummary(t: Throwable): String = when (t) {
         is HttpStatusException -> "HTTP ${t.code}"
         is IllegalArgumentException -> "Invalid HTTPS URL"
         else -> t::class.simpleName ?: "NetworkError"
@@ -59,15 +77,19 @@ object CloudVoicePipeline {
 
     suspend fun transcribeAudio(
         wavBytes: ByteArray,
-        settings: AppSettings,
+        provider: ApiProviderProfile,
+        apiKey: String,
+        modelId: String,
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val apiKey = settings.transcriberApiKey.trim()
-            if (apiKey.isEmpty()) error("Transcriber API key is missing")
-            when (settings.transcriberFormat) {
-                ApiProviderFormat.OPENAI_COMPATIBLE -> transcribeOpenAi(wavBytes, settings, apiKey)
-                ApiProviderFormat.GEMINI -> transcribeGemini(wavBytes, settings, apiKey)
-                ApiProviderFormat.OFFLINE_ONLY -> error("Transcriber is set to Offline Local")
+            val key = apiKey.trim()
+            if (key.isEmpty()) error("API key is missing")
+            if (!isSafeHeaderValue(key)) error("Invalid characters in API key")
+            when (provider.type) {
+                ApiProviderType.OPENAI_COMPATIBLE -> transcribeOpenAi(wavBytes, provider.normalizedBaseUrl(), modelId, key)
+                ApiProviderType.GEMINI -> transcribeGemini(wavBytes, provider.normalizedBaseUrl(), modelId, key)
+                ApiProviderType.ANTHROPIC -> error("Anthropic does not support audio transcription")
+                ApiProviderType.LOCAL_ON_DEVICE -> error("Provider is Local (On-Device)")
             }
         }
     }
@@ -76,34 +98,41 @@ object CloudVoicePipeline {
         rawTranscript: String,
         nowMillis: Long,
         zoneId: ZoneId,
-        settings: AppSettings,
+        provider: ApiProviderProfile?,
+        apiKey: String,
+        modelId: String,
+        clearSentenceRewrite: Boolean,
         baseSource: CaptureSource = CaptureSource.HYBRID_STREAM_REWRITE,
     ): ParsedReminderResult = withContext(Dispatchers.IO) {
         val trimmed = rawTranscript.trim()
-        if (trimmed.isEmpty()) {
-            return@withContext LocalReminderRephraser.process(trimmed, nowMillis, zoneId)
-        }
-        val apiKey = settings.rewriteApiKey.trim()
-        if (settings.rewriteFormat == ApiProviderFormat.OFFLINE_ONLY ||
-            apiKey.isEmpty() ||
-            !settings.clearSentenceRewrite
+        if (trimmed.isEmpty() ||
+            provider == null ||
+            provider.type == ApiProviderType.LOCAL_ON_DEVICE ||
+            apiKey.isBlank() ||
+            modelId.isBlank() ||
+            !clearSentenceRewrite
         ) {
             return@withContext LocalReminderRephraser.process(trimmed, nowMillis, zoneId)
         }
 
+        val key = apiKey.trim()
+        if (!isSafeHeaderValue(key)) {
+            return@withContext LocalReminderRephraser.process(
+                trimmed,
+                nowMillis,
+                zoneId,
+                fallbackNote = "Offline fallback (Invalid API key)",
+            )
+        }
         val now = ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), zoneId)
         val prompt = buildRewritePrompt(trimmed, now)
 
         val responseResult = runCatching {
-            when (settings.rewriteFormat) {
-                ApiProviderFormat.OPENAI_COMPATIBLE -> callOpenAiChat(prompt, settings, apiKey)
-                ApiProviderFormat.GEMINI -> callGeminiText(
-                    baseUrl = settings.rewriteBaseUrl,
-                    model = settings.rewriteModel,
-                    apiKey = apiKey,
-                    prompt = prompt,
-                )
-                ApiProviderFormat.OFFLINE_ONLY -> error("Offline")
+            when (provider.type) {
+                ApiProviderType.OPENAI_COMPATIBLE -> callOpenAiChat(provider.normalizedBaseUrl(), modelId, key, prompt)
+                ApiProviderType.GEMINI -> callGeminiText(provider.normalizedBaseUrl(), modelId, key, prompt)
+                ApiProviderType.ANTHROPIC -> callAnthropicMessages(provider.normalizedBaseUrl(), modelId, key, prompt)
+                ApiProviderType.LOCAL_ON_DEVICE -> error("Offline")
             }
         }
 
@@ -134,80 +163,6 @@ object CloudVoicePipeline {
         )
     }
 
-    suspend fun testTranscriberConnection(settings: AppSettings): ConnectionTestResult =
-        withContext(Dispatchers.IO) {
-            if (settings.transcriberFormat == ApiProviderFormat.OFFLINE_ONLY) {
-                return@withContext ConnectionTestResult(true, "Offline Local mode enabled")
-            }
-            val key = settings.transcriberApiKey.trim()
-            if (key.isEmpty()) {
-                return@withContext ConnectionTestResult(false, "Enter an API key first")
-            }
-            runCatching {
-                when (settings.transcriberFormat) {
-                    ApiProviderFormat.OPENAI_COMPATIBLE -> {
-                        val base = validateHttpsBaseUrl(settings.transcriberBaseUrl)
-                        val code = httpGetStatus("$base/models", mapOf("Authorization" to "Bearer $key"))
-                        if (code in 200..299) {
-                            ConnectionTestResult(true, "Connected (HTTP $code)")
-                        } else {
-                            ConnectionTestResult(false, "Server returned HTTP $code")
-                        }
-                    }
-                    ApiProviderFormat.GEMINI -> {
-                        val root = validateHttpsBaseUrl(normalizeGeminiBase(settings.transcriberBaseUrl))
-                        val model = encodePathSegment(settings.transcriberModel)
-                        val code = httpGetStatus(
-                            "$root/v1beta/models/$model",
-                            mapOf("x-goog-api-key" to key),
-                        )
-                        if (code in 200..299) {
-                            ConnectionTestResult(true, "Gemini model ready (HTTP $code)")
-                        } else {
-                            ConnectionTestResult(false, "Gemini returned HTTP $code")
-                        }
-                    }
-                    ApiProviderFormat.OFFLINE_ONLY -> ConnectionTestResult(true, "Offline Local")
-                }
-            }.getOrElse { err ->
-                ConnectionTestResult(false, "Connection failed (${safeErrorSummary(err)})")
-            }
-        }
-
-    suspend fun testRewriteConnection(settings: AppSettings): ConnectionTestResult =
-        withContext(Dispatchers.IO) {
-            if (settings.rewriteFormat == ApiProviderFormat.OFFLINE_ONLY) {
-                return@withContext ConnectionTestResult(true, "Offline Local rephraser ready")
-            }
-            val key = settings.rewriteApiKey.trim()
-            if (key.isEmpty()) {
-                return@withContext ConnectionTestResult(false, "Enter an API key first")
-            }
-            runCatching {
-                val reply = when (settings.rewriteFormat) {
-                    ApiProviderFormat.OPENAI_COMPATIBLE -> callOpenAiChat(
-                        prompt = "Reply with OK only.",
-                        settings = settings,
-                        apiKey = key,
-                    )
-                    ApiProviderFormat.GEMINI -> callGeminiText(
-                        baseUrl = settings.rewriteBaseUrl,
-                        model = settings.rewriteModel,
-                        apiKey = key,
-                        prompt = "Reply with OK only.",
-                    )
-                    ApiProviderFormat.OFFLINE_ONLY -> "OK"
-                }
-                if (reply.isNotBlank()) {
-                    ConnectionTestResult(true, "Connected and responded")
-                } else {
-                    ConnectionTestResult(false, "Empty response from model")
-                }
-            }.getOrElse { err ->
-                ConnectionTestResult(false, "Connection failed (${safeErrorSummary(err)})")
-            }
-        }
-
     internal fun buildRewritePrompt(rawTranscript: String, now: ZonedDateTime): String {
         val isoNow = now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm"))
         return """
@@ -233,12 +188,31 @@ object CloudVoicePipeline {
     internal fun parseGeminiRewriteResponse(responseBody: String): String? {
         return runCatching {
             val root = JSONObject(responseBody)
-            root.getJSONArray("candidates")
+            val parts = root.getJSONArray("candidates")
                 .getJSONObject(0)
                 .getJSONObject("content")
                 .getJSONArray("parts")
-                .getJSONObject(0)
-                .getString("text")
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                if (part.optBoolean("thought", false)) continue
+                val text = part.optString("text", "")
+                if (text.isNotBlank()) return@runCatching text
+            }
+            null
+        }.getOrNull()
+    }
+
+    internal fun parseAnthropicRewriteResponse(responseBody: String): String? {
+        return runCatching {
+            val root = JSONObject(responseBody)
+            val content = root.getJSONArray("content")
+            for (i in 0 until content.length()) {
+                val block = content.optJSONObject(i) ?: continue
+                if (block.optString("type") != "text") continue
+                val text = block.optString("text", "")
+                if (text.isNotBlank()) return@runCatching text
+            }
+            null
         }.getOrNull()
     }
 
@@ -271,7 +245,6 @@ object CloudVoicePipeline {
             } else {
                 null
             }
-
             val validFuture = if (nowMillis != null) {
                 LocalTimeParser.isValidFutureTrigger(parsedMillis, nowMillis)
             } else {
@@ -296,8 +269,8 @@ object CloudVoicePipeline {
         }.getOrNull()
     }
 
-    private fun transcribeOpenAi(wavBytes: ByteArray, settings: AppSettings, apiKey: String): String {
-        val base = validateHttpsBaseUrl(settings.transcriberBaseUrl)
+    private fun transcribeOpenAi(wavBytes: ByteArray, baseUrl: String, modelId: String, apiKey: String): String {
+        val base = validateHttpsBaseUrl(baseUrl)
         val boundary = "----RemindBoundary${UUID.randomUUID()}"
         val conn = (URL("$base/audio/transcriptions").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -312,7 +285,7 @@ object CloudVoicePipeline {
             DataOutputStream(BufferedOutputStream(conn.outputStream)).use { out ->
                 out.writeBytes("--$boundary\r\n")
                 out.writeBytes("Content-Disposition: form-data; name=\"model\"\r\n\r\n")
-                out.writeBytes("${settings.transcriberModel.trim()}\r\n")
+                out.writeBytes("${modelId.trim()}\r\n")
 
                 out.writeBytes("--$boundary\r\n")
                 out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n")
@@ -328,12 +301,11 @@ object CloudVoicePipeline {
         }
     }
 
-    private fun transcribeGemini(wavBytes: ByteArray, settings: AppSettings, apiKey: String): String {
-        val root = validateHttpsBaseUrl(normalizeGeminiBase(settings.transcriberBaseUrl))
-        val model = encodePathSegment(settings.transcriberModel)
+    private fun transcribeGemini(wavBytes: ByteArray, baseUrl: String, modelId: String, apiKey: String): String {
+        val root = validateHttpsBaseUrl(baseUrl)
+        val model = encodePathSegment(modelId.trim().removePrefix("models/"))
         val endpoint = "$root/v1beta/models/$model:generateContent"
         val base64Audio = Base64.encodeToString(wavBytes, Base64.NO_WRAP)
-
         val payload = JSONObject().apply {
             put(
                 "contents",
@@ -358,17 +330,15 @@ object CloudVoicePipeline {
         return parseGeminiRewriteResponse(body)?.trim() ?: ""
     }
 
-    private fun callOpenAiChat(prompt: String, settings: AppSettings, apiKey: String): String {
-        val base = validateHttpsBaseUrl(settings.rewriteBaseUrl)
+    private fun callOpenAiChat(baseUrl: String, modelId: String, apiKey: String, prompt: String): String {
+        val base = validateHttpsBaseUrl(baseUrl)
         val payload = JSONObject().apply {
-            put("model", settings.rewriteModel.trim())
+            put("model", modelId.trim())
             put("temperature", 0.1)
             put(
                 "messages",
                 JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("content", prompt),
+                    JSONObject().put("role", "user").put("content", prompt),
                 ),
             )
         }
@@ -377,18 +347,13 @@ object CloudVoicePipeline {
             jsonBody = payload.toString(),
             headers = mapOf("Authorization" to "Bearer $apiKey"),
         )
-        return parseOpenAiRewriteResponse(body) ?: error("Missing choices in response")
+        return parseOpenAiRewriteResponse(body) ?: error("Missing choices")
     }
 
-    private fun callGeminiText(
-        baseUrl: String,
-        model: String,
-        apiKey: String,
-        prompt: String,
-    ): String {
-        val root = validateHttpsBaseUrl(normalizeGeminiBase(baseUrl))
-        val encodedModel = encodePathSegment(model)
-        val endpoint = "$root/v1beta/models/$encodedModel:generateContent"
+    private fun callGeminiText(baseUrl: String, modelId: String, apiKey: String, prompt: String): String {
+        val root = validateHttpsBaseUrl(baseUrl)
+        val encoded = encodePathSegment(modelId.trim().removePrefix("models/"))
+        val endpoint = "$root/v1beta/models/$encoded:generateContent"
         val payload = JSONObject().apply {
             put(
                 "contents",
@@ -402,17 +367,32 @@ object CloudVoicePipeline {
             put("generationConfig", JSONObject().put("temperature", 0.1))
         }
         val body = postJson(endpoint, payload.toString(), mapOf("x-goog-api-key" to apiKey))
-        return parseGeminiRewriteResponse(body) ?: error("Missing candidates in response")
+        return parseGeminiRewriteResponse(body) ?: error("Missing candidates")
     }
 
-    private fun normalizeGeminiBase(raw: String): String {
-        val cleaned = raw.trim().trimEnd('/')
-        return when {
-            cleaned.isEmpty() || cleaned.contains("api.groq.com") || cleaned.contains("api.openai.com") ->
-                "https://generativelanguage.googleapis.com"
-            cleaned.endsWith("/v1beta") -> cleaned.removeSuffix("/v1beta")
-            else -> cleaned
+    private fun callAnthropicMessages(baseUrl: String, modelId: String, apiKey: String, prompt: String): String {
+        val root = validateHttpsBaseUrl(baseUrl)
+        val endpoint = if (root.endsWith("/v1/messages")) root else "$root/v1/messages"
+        val payload = JSONObject().apply {
+            put("model", modelId.trim())
+            put("max_tokens", 512)
+            put("temperature", 0.1)
+            put(
+                "messages",
+                JSONArray().put(
+                    JSONObject().put("role", "user").put("content", prompt),
+                ),
+            )
         }
+        val body = postJson(
+            url = endpoint,
+            jsonBody = payload.toString(),
+            headers = mapOf(
+                "x-api-key" to apiKey,
+                "anthropic-version" to "2023-06-01",
+            ),
+        )
+        return parseAnthropicRewriteResponse(body) ?: error("Missing content")
     }
 
     private fun postJson(url: String, jsonBody: String, headers: Map<String, String>): String {
@@ -428,21 +408,6 @@ object CloudVoicePipeline {
         try {
             conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
             return readResponse(conn)
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun httpGetStatus(url: String, headers: Map<String, String>): Int {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            instanceFollowRedirects = false
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            headers.forEach { (k, v) -> setRequestProperty(k, v) }
-        }
-        return try {
-            conn.responseCode
         } finally {
             conn.disconnect()
         }
