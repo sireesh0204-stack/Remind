@@ -10,3 +10,4 @@
 | `56e6a8d` | Tune post-speech auto-save pause to 3.0s (`122/122` tests) | `gate: pass` \| `review: not required` |
 | `d0c28ec` | Set final post-speech auto-save pause to 2.0s (`122/122` tests) | `gate: pass` \| `review: not required` |
 | `332d3fd` | Local PKCS12 release signing, R8 keep rules, v1.0.0 (`122/122`, R8 API 35 smoke pass) | `gate: pass` \| `review: skipped (I don't have much quota, I will check myself)` |
+| `655de56` | Swipe-to-dismiss, 4 MotionSites 3D/AGSL themes, quiet in-app alarm, v1.1.0 (`132/132`, `3/3` API 35, R8 pass) | `gate: pass` \| `review: skipped (Skip review final review now required)` |
