@@ -15,7 +15,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import com.portfolio.remind.RemindApplication
 import com.portfolio.remind.alarm.AlarmRingingService
-import com.portfolio.remind.model.ThemeMode
 import com.portfolio.remind.ui.theme.RemindTheme
 import kotlinx.coroutines.flow.collectLatest
 
@@ -62,7 +61,8 @@ class AlarmRingingActivity : ComponentActivity() {
                 }
             }
 
-            RemindTheme(themeMode = ThemeMode.OLED_DARK) {
+            val activeSettings by app.settingsRepository.settings.collectAsState()
+            RemindTheme(themeMode = activeSettings.themeMode, forceDarkForAlarm = true) {
                 AlarmRingingScreen(
                     clockText = clockText,
                     reminderText = reminder.cleanText,
@@ -87,6 +87,21 @@ class AlarmRingingActivity : ComponentActivity() {
                         startService(svc)
                         finish()
                     },
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (reminderId > 0L && AlarmRingingService.activeAlarmId.value == reminderId) {
+            runCatching {
+                startService(
+                    AlarmRingingService.createActionIntent(
+                        this,
+                        AlarmRingingService.ACTION_UI_VISIBLE,
+                        reminderId,
+                    ),
                 )
             }
         }

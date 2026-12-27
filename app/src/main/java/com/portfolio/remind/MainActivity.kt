@@ -15,10 +15,22 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -27,6 +39,7 @@ import com.portfolio.remind.ui.QuickFixSheet
 import com.portfolio.remind.ui.RemindViewModel
 import com.portfolio.remind.ui.SettingsScreen
 import com.portfolio.remind.ui.VoiceOverlayActivity
+import com.portfolio.remind.ui.theme.RemindMotion
 import com.portfolio.remind.ui.theme.RemindTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -98,47 +111,83 @@ class MainActivity : ComponentActivity() {
             }
 
             RemindTheme(themeMode = settings.themeMode) {
-                if (nav.showSettings) {
-                    SettingsScreen(
-                        settings = settings,
-                        providerHasKey = providerHasKey,
-                        decryptFailedProviders = decryptFailedProviders,
-                        secretSaveError = secretSaveError,
-                        busyProviderId = busyProviderId,
-                        statusBanner = providerStatusBanner,
-                        onUpdateSettings = { viewModel.updateSettings(it) },
-                        onSelectVoiceModel = { pid, mid -> viewModel.selectVoiceModel(pid, mid) },
-                        onSelectRewriteModel = { pid, mid -> viewModel.selectRewriteModel(pid, mid) },
-                        onSetUseDifferentRewriteProvider = { viewModel.setUseDifferentRewriteProvider(it) },
-                        onUpsertProvider = { profile, active -> viewModel.upsertProvider(profile, active) },
-                        onRemoveProvider = { viewModel.removeProvider(it) },
-                        onSaveKeyAndFetch = { profile, key, forVoice, onSaved ->
-                            viewModel.saveKeyAndFetchModels(profile, key, forVoice, onSaved)
+                val sheetDepthProgress by animateFloatAsState(
+                    targetValue = if (nav.showQuickSheet) 1f else 0f,
+                    animationSpec = tween(durationMillis = 280, easing = RemindMotion.aquamorphicEasing),
+                    label = "sheetDepth3D",
+                )
+                AnimatedContent(
+                    targetState = nav.showSettings,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val s = 1f - sheetDepthProgress * 0.055f
+                            scaleX = s
+                            scaleY = s
+                            rotationX = sheetDepthProgress * 3.2f
+                            alpha = 1f - sheetDepthProgress * 0.18f
+                            cameraDistance = 16f * density
                         },
-                        onClearProviderKey = { viewModel.clearProviderKey(it) },
-                        onTestGeminiLiveWs = { viewModel.testGeminiLiveHandshake(it) },
-                        onDismissBanner = { viewModel.dismissProviderBanner() },
-                        onPickDefaultRingtone = {
-                            launchRingtonePicker(isDefault = true, currentUri = settings.defaultRingtoneUri)
-                        },
-                        onRequestNotifications = { requestNotificationPermission() },
-                        onBack = { viewModel.closeSettings() },
-                    )
-                } else {
-                    HomeScreen(
-                        reminders = reminders,
-                        filter = filter,
-                        listState = homeListState,
-                        onFilterChange = { viewModel.setFilter(it) },
-                        onSpeakClick = {
-                            startActivity(VoiceOverlayActivity.createLaunchIntent(this))
-                        },
-                        onAddManualClick = { viewModel.openNewManualSheet() },
-                        onSettingsClick = { viewModel.openSettings() },
-                        onEditReminder = { item -> viewModel.openEditSheet(item) },
-                        onToggleCompleted = { viewModel.toggleCompleted(it) },
-                        onDeleteReminder = { viewModel.deleteReminder(it.id) },
-                    )
+                    transitionSpec = {
+                        val enterOffset: (Int) -> Int = if (targetState) { w -> w / 6 } else { w -> -w / 6 }
+                        val exitOffset: (Int) -> Int = if (targetState) { w -> -w / 10 } else { w -> w / 10 }
+                        (slideInHorizontally(
+                            animationSpec = tween(280, easing = RemindMotion.aquamorphicEasing),
+                            initialOffsetX = enterOffset,
+                        ) + scaleIn(
+                            animationSpec = tween(280, easing = RemindMotion.aquamorphicEasing),
+                            initialScale = 0.94f,
+                        ) + fadeIn(tween(240))) togetherWith (
+                            slideOutHorizontally(
+                                animationSpec = tween(240, easing = RemindMotion.aquamorphicEasing),
+                                targetOffsetX = exitOffset,
+                            ) + fadeOut(tween(180))
+                        )
+                    },
+                    label = "rootScreenTransition",
+                ) { showSettings ->
+                    if (showSettings) {
+                        SettingsScreen(
+                            settings = settings,
+                            providerHasKey = providerHasKey,
+                            decryptFailedProviders = decryptFailedProviders,
+                            secretSaveError = secretSaveError,
+                            busyProviderId = busyProviderId,
+                            statusBanner = providerStatusBanner,
+                            onUpdateSettings = { viewModel.updateSettings(it) },
+                            onSelectVoiceModel = { pid, mid -> viewModel.selectVoiceModel(pid, mid) },
+                            onSelectRewriteModel = { pid, mid -> viewModel.selectRewriteModel(pid, mid) },
+                            onSetUseDifferentRewriteProvider = { viewModel.setUseDifferentRewriteProvider(it) },
+                            onUpsertProvider = { profile, active -> viewModel.upsertProvider(profile, active) },
+                            onRemoveProvider = { viewModel.removeProvider(it) },
+                            onSaveKeyAndFetch = { profile, key, forVoice, onSaved ->
+                                viewModel.saveKeyAndFetchModels(profile, key, forVoice, onSaved)
+                            },
+                            onClearProviderKey = { viewModel.clearProviderKey(it) },
+                            onTestGeminiLiveWs = { viewModel.testGeminiLiveHandshake(it) },
+                            onDismissBanner = { viewModel.dismissProviderBanner() },
+                            onPickDefaultRingtone = {
+                                launchRingtonePicker(isDefault = true, currentUri = settings.defaultRingtoneUri)
+                            },
+                            onRequestNotifications = { requestNotificationPermission() },
+                            onBack = { viewModel.closeSettings() },
+                        )
+                    } else {
+                        HomeScreen(
+                            reminders = reminders,
+                            filter = filter,
+                            listState = homeListState,
+                            onFilterChange = { viewModel.setFilter(it) },
+                            onSpeakClick = {
+                                startActivity(VoiceOverlayActivity.createLaunchIntent(this@MainActivity))
+                            },
+                            onAddManualClick = { viewModel.openNewManualSheet() },
+                            onSettingsClick = { viewModel.openSettings() },
+                            onEditReminder = { item -> viewModel.openEditSheet(item) },
+                            onToggleCompleted = { viewModel.toggleCompleted(it) },
+                            onDeleteReminder = { viewModel.deleteReminder(it.id) },
+                        )
+                    }
                 }
 
                 if (nav.showQuickSheet && (editingId == null || editingReminder != null)) {

@@ -1,5 +1,6 @@
 package com.portfolio.remind.alarm
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -87,10 +88,17 @@ class AlarmRingingService : Service() {
                 handleSnooze(if (reminderId > 0) reminderId else activeReminderId)
                 return START_NOT_STICKY
             }
+            ACTION_UI_VISIBLE -> {
+                if (activeReminderId > 0L && (reminderId <= 0L || reminderId == activeReminderId)) {
+                    demoteNotificationToQuiet()
+                }
+                return START_NOT_STICKY
+            }
             else -> {
                 val app = application as RemindApplication
                 val snoozeMins = app.settingsRepository.current.snoozeMinutes
                 ensureChannel(this)
+                ensureQuietChannel(this)
 
                 if (reminderId <= 0L) {
                     if (activeReminderId > 0L) {
@@ -127,11 +135,14 @@ class AlarmRingingService : Service() {
 
                 // Always satisfy FGS contract immediately; keep current ringing alarm if incoming ID is stale.
                 if (activeReminderId <= 0L) {
+                    val quiet = shouldStartQuiet()
                     val placeholder = buildAlarmNotification(
                         context = this,
                         reminderId = reminderId,
                         title = "Reminder Alarm",
                         snoozeMinutes = snoozeMins,
+                        channelId = if (quiet) CHANNEL_ID_QUIET else CHANNEL_ID,
+                        includeFullScreenIntent = !quiet,
                     )
                     val started = startForegroundCompat(
                         notification = placeholder,
@@ -234,11 +245,14 @@ class AlarmRingingService : Service() {
         activeReminderTitle = reminder.cleanText
         _activeAlarmId.value = reminderId
 
+        val useQuiet = shouldStartQuiet()
         val notification = buildAlarmNotification(
             context = this,
             reminderId = reminder.id,
             title = reminder.cleanText,
             snoozeMinutes = settings.snoozeMinutes,
+            channelId = if (useQuiet) CHANNEL_ID_QUIET else CHANNEL_ID,
+            includeFullScreenIntent = !useQuiet,
         )
         if (!startForegroundCompat(
                 notification = notification,
@@ -303,7 +317,48 @@ class AlarmRingingService : Service() {
         try {
             startActivity(fullScreen)
         } catch (_: Throwable) {
+            if (useQuiet) {
+                val highNotif = buildAlarmNotification(
+                    context = this,
+                    reminderId = reminder.id,
+                    title = reminder.cleanText,
+                    snoozeMinutes = settings.snoozeMinutes,
+                    channelId = CHANNEL_ID,
+                    includeFullScreenIntent = true,
+                )
+                startForegroundCompat(
+                    notification = highNotif,
+                    fallbackReminderId = reminder.id,
+                    fallbackTitle = reminder.cleanText,
+                    snoozeMinutes = settings.snoozeMinutes,
+                )
+            }
         }
+    }
+
+    private fun shouldStartQuiet(): Boolean {
+        val app = application as RemindApplication
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        return shouldUseQuietNotification(
+            isAppInForeground = app.isAppInForeground,
+            isInteractive = pm.isInteractive,
+            isKeyguardLocked = km.isKeyguardLocked,
+        )
+    }
+
+    private fun demoteNotificationToQuiet() {
+        val app = application as RemindApplication
+        ensureQuietChannel(this)
+        val quietNotif = buildAlarmNotification(
+            context = this,
+            reminderId = activeReminderId,
+            title = activeReminderTitle,
+            snoozeMinutes = app.settingsRepository.current.snoozeMinutes,
+            channelId = CHANNEL_ID_QUIET,
+            includeFullScreenIntent = false,
+        )
+        startForegroundCompat(quietNotif)
     }
 
     private fun handleDismiss(reminderId: Long) {
@@ -530,11 +585,19 @@ class AlarmRingingService : Service() {
         const val ACTION_SNOOZE = "com.portfolio.remind.alarm.SNOOZE"
         const val ACTION_DISMISS = "com.portfolio.remind.alarm.DISMISS"
         const val ACTION_STOP = "com.portfolio.remind.alarm.STOP"
+        const val ACTION_UI_VISIBLE = "com.portfolio.remind.alarm.UI_VISIBLE"
         const val EXTRA_REMINDER_ID = "extra_reminder_id"
 
         const val CHANNEL_ID = "remind_alarm_channel"
+        const val CHANNEL_ID_QUIET = "remind_alarm_quiet_channel"
         const val FALLBACK_CHANNEL_ID = "remind_alarm_fallback_channel"
         const val NOTIFICATION_ID = 4101
+
+        internal fun shouldUseQuietNotification(
+            isAppInForeground: Boolean,
+            isInteractive: Boolean,
+            isKeyguardLocked: Boolean,
+        ): Boolean = isAppInForeground && isInteractive && !isKeyguardLocked
 
         private const val AUTO_SNOOZE_MS = 10 * 60_000L
         private const val TTS_MAX_WAIT_MS = 6_000L
@@ -587,6 +650,22 @@ class AlarmRingingService : Service() {
             nm.createNotificationChannel(channel)
         }
 
+        fun ensureQuietChannel(context: Context) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_ID_QUIET) != null) return
+            val channel = NotificationChannel(
+                CHANNEL_ID_QUIET,
+                context.getString(R.string.alarm_quiet_channel_name),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = context.getString(R.string.alarm_quiet_channel_desc)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                setSound(null, null)
+                enableVibration(false)
+            }
+            nm.createNotificationChannel(channel)
+        }
+
         fun ensureFallbackChannel(context: Context) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.getNotificationChannel(FALLBACK_CHANNEL_ID) != null) return
@@ -615,6 +694,7 @@ class AlarmRingingService : Service() {
             title: String,
             snoozeMinutes: Int,
             channelId: String = CHANNEL_ID,
+            includeFullScreenIntent: Boolean = (channelId != CHANNEL_ID_QUIET),
         ): Notification {
             val fullScreenIntent = AlarmRingingActivity.createIntent(context, reminderId)
             val fullScreenPi = PendingIntent.getActivity(
@@ -646,20 +726,24 @@ class AlarmRingingService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
-            return NotificationCompat.Builder(context, channelId)
+            val builder = NotificationCompat.Builder(context, channelId)
                 .setSmallIcon(R.drawable.ic_alarm_bell)
                 .setContentTitle("Reminder Alarm")
                 .setContentText(title)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setPriority(
+                    if (includeFullScreenIntent) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_LOW,
+                )
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setOngoing(true)
                 .setAutoCancel(false)
-                .setFullScreenIntent(fullScreenPi, true)
                 .setContentIntent(fullScreenPi)
                 .addAction(0, "Snooze ${snoozeMinutes}m", snoozePi)
                 .addAction(0, "Dismiss", dismissPi)
-                .build()
+            if (includeFullScreenIntent) {
+                builder.setFullScreenIntent(fullScreenPi, true)
+            }
+            return builder.build()
         }
 
         fun createActionIntent(context: Context, action: String, reminderId: Long): Intent {

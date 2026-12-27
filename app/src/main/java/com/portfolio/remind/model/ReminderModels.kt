@@ -67,10 +67,15 @@ enum class CaptureSource {
     MANUAL,
 }
 
-enum class ThemeMode(val displayName: String) {
-    SYSTEM_ADAPTIVE("System Adaptive"),
-    LIGHT("Light"),
-    OLED_DARK("OLED Dark"),
+enum class ThemeMode(
+    val displayName: String,
+    val subtitle: String,
+) {
+    SYSTEM_ADAPTIVE("System Adaptive", "Nexar light · Dunelight OLED"),
+    DUNELIGHT("Dunelight", "OLED obsidian · violet horizon"),
+    DRIFT("Drift", "Warm espresso · calm focus"),
+    HAVEN("Haven", "Spatial glass · mint-teal glow"),
+    NEXAR("Nexar", "Airy daylight · crisp bento"),
 }
 
 data class ReminderItem(

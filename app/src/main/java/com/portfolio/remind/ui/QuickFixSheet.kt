@@ -1,9 +1,16 @@
 package com.portfolio.remind.ui
 
 import android.text.format.DateFormat
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -12,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -20,8 +28,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -32,8 +38,6 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PriorityHigh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -76,6 +80,11 @@ import com.portfolio.remind.model.RecurrenceRule
 import com.portfolio.remind.model.RecurrenceType
 import com.portfolio.remind.model.ReminderItem
 import com.portfolio.remind.model.ReminderStatus
+import com.portfolio.remind.ui.components.SlidingPillTabBar
+import com.portfolio.remind.ui.components.SpecularSurface
+import com.portfolio.remind.ui.components.TactilePillButton
+import com.portfolio.remind.ui.theme.RemindMotion
+import com.portfolio.remind.ui.theme.RemindTextStyles
 import com.portfolio.remind.ui.theme.remindColors
 import com.portfolio.remind.ui.theme.tabularNums
 import kotlinx.coroutines.delay
@@ -218,7 +227,18 @@ fun QuickFixSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.surfaceCard,
+        containerColor = colors.surfaceElevated,
+        shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(top = 12.dp, bottom = 6.dp)
+                    .width(42.dp)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(colors.onSurfaceVariant.copy(alpha = 0.35f)),
+            )
+        },
     ) {
         Column(
             modifier = Modifier
@@ -278,26 +298,15 @@ fun QuickFixSheet(
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .selectableGroup(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ModeRadioPill(
-                    label = "Reminder",
-                    selected = !isNoteMode,
-                    onClick = { isNoteMode = false },
-                )
-                ModeRadioPill(
-                    label = "Note",
-                    selected = isNoteMode,
-                    onClick = {
-                        isNoteMode = true
-                        timeError = null
-                    },
-                )
-            }
+            SlidingPillTabBar(
+                items = listOf(false, true),
+                selectedIndex = if (isNoteMode) 1 else 0,
+                labelFor = { isNote -> if (isNote) "Note" else "Reminder" },
+                onSelect = { _, isNote ->
+                    isNoteMode = isNote
+                    if (isNote) timeError = null
+                },
+            )
 
             OutlinedTextField(
                 value = noteText,
@@ -310,63 +319,67 @@ fun QuickFixSheet(
                 shape = RoundedCornerShape(16.dp),
             )
 
-            if (!isNoteMode) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = colors.surfaceLow,
-                    shape = RoundedCornerShape(16.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+            AnimatedVisibility(
+                visible = !isNoteMode,
+                enter = fadeIn(tween(180, easing = RemindMotion.aquamorphicEasing)) + expandVertically(),
+                exit = fadeOut(tween(140)) + shrinkVertically(),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    SpecularSurface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        containerColor = colors.surfaceCard,
+                        borderAccent = if (pickedTimeMillis != null) colors.primary.copy(alpha = 0.38f) else colors.error.copy(alpha = 0.55f),
                     ) {
                         Row(
-                            modifier = Modifier.weight(1f, fill = false),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Alarm,
-                                contentDescription = null,
-                                tint = if (pickedTimeMillis != null) colors.primary else colors.error,
-                            )
-                            Text(
-                                text = pickedTimeMillis?.let {
-                                    TimeFormatters.formatAlarmBadge(it, is24Hour = is24Hour, nowMillis = nowMillis)
-                                } ?: "No alarm time set",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (pickedTimeMillis != null) colors.onSurface else colors.error,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
-                            )
-                        }
-                        if (pickedTimeMillis != null) {
-                            Spacer(Modifier.width(8.dp))
-                            TextButton(
-                                onClick = {
-                                    pickedTimeMillis = null
-                                    timeError = null
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp),
+                            Row(
+                                modifier = Modifier.weight(1f, fill = false),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text("Clear")
+                                Icon(
+                                    imageVector = Icons.Rounded.Alarm,
+                                    contentDescription = null,
+                                    tint = if (pickedTimeMillis != null) colors.primary else colors.error,
+                                )
+                                Text(
+                                    text = pickedTimeMillis?.let {
+                                        TimeFormatters.formatAlarmBadge(it, is24Hour = is24Hour, nowMillis = nowMillis)
+                                    } ?: "No alarm time set",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (pickedTimeMillis != null) colors.onSurface else colors.error,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = androidx.compose.material3.LocalTextStyle.current.tabularNums(),
+                                )
+                            }
+                            if (pickedTimeMillis != null) {
+                                Spacer(Modifier.width(8.dp))
+                                TextButton(
+                                    onClick = {
+                                        pickedTimeMillis = null
+                                        timeError = null
+                                    },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text("Clear")
+                                }
                             }
                         }
                     }
-                }
 
-                Text(
-                    text = "QUICK SET",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.4.sp,
-                    color = colors.onSurfaceVariant,
-                )
+                    Text(
+                        text = "QUICK SET",
+                        style = RemindTextStyles.hudLabel,
+                        color = colors.onSurfaceVariant,
+                    )
 
                 if (timeError != null) {
                     Text(
@@ -415,9 +428,7 @@ fun QuickFixSheet(
 
                 Text(
                     text = "REPEAT",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.4.sp,
+                    style = RemindTextStyles.hudLabel,
                     color = colors.onSurfaceVariant,
                 )
 
@@ -472,12 +483,15 @@ fun QuickFixSheet(
                     }
                 }
 
-                if (repeatType != RecurrenceType.NONE) {
-                    Surface(
+                AnimatedVisibility(
+                    visible = repeatType != RecurrenceType.NONE,
+                    enter = fadeIn(tween(180, easing = RemindMotion.aquamorphicEasing)) + expandVertically(),
+                    exit = fadeOut(tween(140)) + shrinkVertically(),
+                ) {
+                    SpecularSurface(
                         modifier = Modifier.fillMaxWidth(),
-                        color = colors.surfaceLow,
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(18.dp),
+                        containerColor = colors.surfaceCard,
                     ) {
                         Column(
                             modifier = Modifier
@@ -732,13 +746,11 @@ fun QuickFixSheet(
                     }
                 }
 
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .clickable(onClick = onPickRingtone),
-                    color = colors.surfaceLow,
-                    shape = RoundedCornerShape(14.dp),
+                SpecularSurface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    containerColor = colors.surfaceCard,
+                    onClick = onPickRingtone,
                 ) {
                     Row(
                         modifier = Modifier
@@ -782,6 +794,7 @@ fun QuickFixSheet(
                         )
                     }
                 }
+                }
             }
 
             Row(
@@ -802,7 +815,7 @@ fun QuickFixSheet(
                         )
                     }
                 }
-                Button(
+                TactilePillButton(
                     onClick = {
                         if (isNoteMode) {
                             timeError = null
@@ -838,14 +851,9 @@ fun QuickFixSheet(
                         }
                     },
                     enabled = noteText.isNotBlank(),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 52.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.primary,
-                        contentColor = colors.onPrimary,
-                    ),
+                    modifier = Modifier.weight(1f),
+                    minHeight = 52.dp,
+                    cornerRadius = 18.dp,
                 ) {
                     Text(
                         text = when {
@@ -1028,43 +1036,6 @@ private fun IntervalStepperRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
-            )
-        }
-    }
-}
-
-@Composable
-private fun ModeRadioPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = remindColors()
-    Surface(
-        modifier = Modifier
-            .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .selectable(
-                selected = selected,
-                role = Role.RadioButton,
-                onClick = onClick,
-            ),
-        color = if (selected) colors.primaryContainer else colors.surfaceLow,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (selected) colors.primary else colors.outlineVariant,
-        ),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = label,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (selected) colors.primary else colors.onSurfaceVariant,
             )
         }
     }

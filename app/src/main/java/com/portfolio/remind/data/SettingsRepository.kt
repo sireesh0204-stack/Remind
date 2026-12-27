@@ -308,7 +308,7 @@ class SettingsRepository internal constructor(
             ?: ApiProviderProfile.DEFAULT_REWRITE_MODEL_ID
         val defaultUseDiff = rewriteProviderId != voiceProviderId
 
-        val themeMode = parseEnum(prefs.getString(K_THEME_MODE, null), ThemeMode.SYSTEM_ADAPTIVE)
+        val themeMode = parseThemeMode(prefs.getString(K_THEME_MODE, null))
 
         return AppSettings(
             providers = providers,
@@ -346,9 +346,11 @@ class SettingsRepository internal constructor(
             .apply()
     }
 
-    private inline fun <reified T : Enum<T>> parseEnum(raw: String?, fallback: T): T {
-        if (raw == null) return fallback
-        return enumValues<T>().firstOrNull { it.name == raw } ?: fallback
+    private fun parseThemeMode(raw: String?): ThemeMode = when (raw) {
+        null -> ThemeMode.SYSTEM_ADAPTIVE
+        "OLED_DARK" -> ThemeMode.DUNELIGHT
+        "LIGHT" -> ThemeMode.NEXAR
+        else -> enumValues<ThemeMode>().firstOrNull { it.name == raw } ?: ThemeMode.SYSTEM_ADAPTIVE
     }
 
     companion object {

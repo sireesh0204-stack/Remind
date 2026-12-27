@@ -7,4 +7,6 @@
     <string name="widget_description">Tap to speak a reminder immediately</string>
     <string name="alarm_channel_name">Reminder Alarms</string>
     <string name="alarm_channel_desc">Ringing alarm alerts for scheduled reminders</string>
+    <string name="alarm_quiet_channel_name">Active Alarm (In-App)</string>
+    <string name="alarm_quiet_channel_desc">Quiet ongoing notification while the full-screen alarm screen is open</string>
 </resources>

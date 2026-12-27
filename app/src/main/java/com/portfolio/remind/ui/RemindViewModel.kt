@@ -26,11 +26,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-enum class ReminderFilter(val label: String) {
-    ALL("All"),
-    MISSING_TIME("Missing Time"),
-    UPCOMING("Upcoming"),
-    NOTES("Notes"),
+enum class ReminderFilter(
+    val label: String,
+    val shortLabel: String = label,
+) {
+    ALL("All", "All"),
+    MISSING_TIME("Missing Time", "Missing"),
+    UPCOMING("Upcoming", "Upcoming"),
+    NOTES("Notes", "Notes"),
 }
 
 data class RemindUiNavState(

@@ -11,6 +11,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -20,6 +21,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +52,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -84,11 +87,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -110,6 +120,10 @@ import com.portfolio.remind.model.ApiProviderType
 import com.portfolio.remind.model.AppSettings
 import com.portfolio.remind.model.DiscoveredModel
 import com.portfolio.remind.model.ThemeMode
+import com.portfolio.remind.ui.components.AmbientBackdrop
+import com.portfolio.remind.ui.components.SpecularSurface
+import com.portfolio.remind.ui.theme.RemindTextStyles
+import com.portfolio.remind.ui.theme.paletteFor
 import com.portfolio.remind.ui.theme.remindColors
 import com.portfolio.remind.voice.OnDeviceStreamingRecognizer
 import java.util.UUID
@@ -191,15 +205,15 @@ fun SettingsScreen(
     val activeVoiceProvider = settings.activeVoiceProvider()
     val anyBusy = busyProviderId != null
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.background)
-            .windowInsetsPadding(WindowInsets.statusBars)
-            .windowInsetsPadding(WindowInsets.navigationBars)
-            .windowInsetsPadding(WindowInsets.displayCutout)
-            .imePadding(),
-    ) {
+    AmbientBackdrop(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .windowInsetsPadding(WindowInsets.displayCutout)
+                .imePadding(),
+        ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -231,11 +245,11 @@ fun SettingsScreen(
                 item(key = "sec_banner") {
                     val text = statusBanner?.first ?: secretSaveError.orEmpty()
                     val isErr = statusBanner?.second ?: true
-                    Surface(
+                    SpecularSurface(
                         modifier = Modifier.fillMaxWidth(),
-                        color = if (isErr) colors.errorContainer else colors.successContainer,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, if (isErr) colors.error else colors.success),
+                        shape = RoundedCornerShape(16.dp),
+                        containerColor = if (isErr) colors.errorContainer else colors.successContainer,
+                        borderAccent = if (isErr) colors.error.copy(alpha = 0.7f) else colors.success.copy(alpha = 0.7f),
                     ) {
                         Row(
                             modifier = Modifier
@@ -696,25 +710,20 @@ fun SettingsScreen(
                         }
                     }
                     Text(
-                        text = "Theme",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.onSurface,
+                        text = "THEME GALLERY",
+                        style = RemindTextStyles.hudLabel,
+                        color = colors.onSurfaceVariant,
                     )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ThemeMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = settings.themeMode == mode,
-                                onClick = { onUpdateSettings { it.copy(themeMode = mode) } },
-                                label = { Text(mode.displayName, fontSize = 12.sp) },
-                            )
-                        }
-                    }
+                    ThemeGalleryPicker(
+                        selected = settings.themeMode,
+                        onSelect = { mode -> onUpdateSettings { it.copy(themeMode = mode) } },
+                    )
                 }
             }
 
             item { Spacer(Modifier.height(16.dp)) }
         }
+    }
     }
 
     if (showAddProviderDialog) {
@@ -811,16 +820,13 @@ private fun ProviderAccordionCard(
         label = "chev_${profile.id}",
     )
 
-    Surface(
+    SpecularSurface(
         modifier = Modifier
             .fillMaxWidth()
             .animateContentSize(),
-        color = if (isActive) colors.primaryContainer.copy(alpha = 0.55f) else colors.surfaceLow,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isActive) colors.primary else colors.outlineVariant.copy(alpha = 0.6f),
-        ),
+        shape = RoundedCornerShape(18.dp),
+        containerColor = if (isActive) colors.primaryContainer.copy(alpha = 0.55f) else colors.surfaceLow,
+        borderAccent = if (isActive) colors.primary.copy(alpha = 0.8f) else null,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -1165,16 +1171,15 @@ private fun ModelDropdownPicker(
             onDismissRequest = { expanded = false },
             properties = DialogProperties(usePlatformDefaultWidth = false),
         ) {
-            Surface(
+            SpecularSurface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .windowInsetsPadding(WindowInsets.displayCutout)
                     .imePadding()
                     .padding(horizontal = 18.dp, vertical = 16.dp)
                     .heightIn(max = 460.dp),
-                color = colors.surfaceCard,
-                shape = RoundedCornerShape(22.dp),
-                border = BorderStroke(1.dp, colors.outlineVariant),
+                shape = RoundedCornerShape(26.dp),
+                containerColor = colors.surfaceElevated,
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -1403,11 +1408,10 @@ private fun SettingsCard(
     content: @Composable () -> Unit,
 ) {
     val colors = remindColors()
-    Surface(
+    SpecularSurface(
         modifier = Modifier.fillMaxWidth(),
-        color = colors.surfaceCard,
-        shape = RoundedCornerShape(22.dp),
-        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.65f)),
+        shape = RoundedCornerShape(24.dp),
+        containerColor = colors.surfaceCard.copy(alpha = if (colors.isDark) 0.90f else 0.98f),
     ) {
         Column(
             modifier = Modifier
@@ -1417,12 +1421,273 @@ private fun SettingsCard(
         ) {
             Text(
                 text = title,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.4.sp,
+                style = RemindTextStyles.hudLabel,
                 color = colors.primary,
             )
             content()
+        }
+    }
+}
+
+@Composable
+private fun ThemeGalleryPicker(
+    selected: ThemeMode,
+    onSelect: (ThemeMode) -> Unit,
+) {
+    val colors = remindColors()
+    val systemSelected = selected == ThemeMode.SYSTEM_ADAPTIVE
+    val systemBorder by animateColorAsState(
+        targetValue = if (systemSelected) colors.primary else colors.outlineVariant.copy(alpha = 0.65f),
+        animationSpec = tween(220),
+        label = "sysThemeBorder",
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SpecularSurface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics {
+                    this.selected = systemSelected
+                    this.role = Role.RadioButton
+                },
+            shape = RoundedCornerShape(18.dp),
+            containerColor = if (systemSelected) colors.primaryContainer.copy(alpha = 0.72f) else colors.surfaceLow,
+            borderAccent = systemBorder,
+            borderWidth = if (systemSelected) 1.5.dp else 1.dp,
+            onClick = { onSelect(ThemeMode.SYSTEM_ADAPTIVE) },
+            onClickLabel = "Select System Adaptive theme",
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 56.dp)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(
+                            Brush.linearGradient(
+                                colors = listOf(Color(0xFF3B82F6), Color(0xFF7C3AED)),
+                            ),
+                        )
+                        .border(1.dp, colors.specularHighlight, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.BrightnessAuto,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = ThemeMode.SYSTEM_ADAPTIVE.displayName,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = ThemeMode.SYSTEM_ADAPTIVE.subtitle,
+                        fontSize = 11.sp,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (systemSelected) {
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(colors.primary),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "Selected",
+                            tint = colors.onPrimary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        val showcaseModes = listOf(
+            listOf(ThemeMode.DUNELIGHT, ThemeMode.DRIFT),
+            listOf(ThemeMode.HAVEN, ThemeMode.NEXAR),
+        )
+        showcaseModes.forEach { rowModes ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                rowModes.forEach { mode ->
+                    ThemePreviewCard(
+                        mode = mode,
+                        isSelected = selected == mode,
+                        onClick = { onSelect(mode) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemePreviewCard(
+    mode: ThemeMode,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val preview = remember(mode) { paletteFor(mode, systemDark = true) }
+    val appColors = remindColors()
+    val borderColor by animateColorAsState(
+        targetValue = if (isSelected) appColors.primary else appColors.outlineVariant.copy(alpha = 0.65f),
+        animationSpec = tween(220),
+        label = "themeBorder_${mode.name}",
+    )
+
+    SpecularSurface(
+        modifier = modifier.semantics {
+            this.selected = isSelected
+            this.role = Role.RadioButton
+        },
+        shape = RoundedCornerShape(20.dp),
+        containerColor = appColors.surfaceLow,
+        borderAccent = borderColor,
+        borderWidth = if (isSelected) 2.dp else 1.dp,
+        onClick = onClick,
+        onClickLabel = "Select ${mode.displayName} theme",
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // Miniature live UI swatch rendered with the theme's real palette
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(84.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .drawBehind {
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                listOf(preview.backgroundGradientTop, preview.backgroundGradientBottom),
+                            ),
+                        )
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(preview.ambientGlowPrimary.copy(alpha = 0.36f), Color.Transparent),
+                                center = Offset(size.width * 0.85f, size.height * 0.18f),
+                                radius = size.width * 0.65f,
+                            ),
+                            radius = size.width * 0.65f,
+                            center = Offset(size.width * 0.85f, size.height * 0.18f),
+                        )
+                    }
+                    .border(1.dp, preview.specularHighlight, RoundedCornerShape(14.dp))
+                    .padding(8.dp),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(6.dp)
+                                .width(28.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(preview.primary.copy(alpha = 0.85f)),
+                        )
+                        if (isSelected) {
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(preview.ctaPillBackground),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Selected",
+                                    tint = preview.ctaPillContent,
+                                    modifier = Modifier.size(11.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    // Mini card + tabular clock silhouette
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(preview.surfaceCard.copy(alpha = 0.92f))
+                            .border(0.75.dp, preview.specularHighlight, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 7.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = "07:30",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = preview.onSurface,
+                            style = RemindTextStyles.monoTelemetry,
+                            maxLines = 1,
+                        )
+                    }
+
+                    // Mini floating CTA pill bar
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(10.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(preview.ctaPillBackground, preview.ctaPillGradientEnd),
+                                ),
+                            ),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.padding(horizontal = 2.dp, vertical = 1.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = mode.displayName,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = appColors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = mode.subtitle,
+                    fontSize = 10.sp,
+                    color = appColors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }

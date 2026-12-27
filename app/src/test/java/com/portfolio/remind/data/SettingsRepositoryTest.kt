@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import com.portfolio.remind.model.ApiProviderProfile
 import com.portfolio.remind.model.ApiProviderType
 import com.portfolio.remind.model.DiscoveredModel
+import com.portfolio.remind.model.ThemeMode
 import com.portfolio.remind.model.VoiceTransport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -260,5 +261,44 @@ class SettingsRepositoryTest {
         exec.runAll()
         assertEquals(true, okCallbackResult)
         assertEquals(false, repo.providerHasKey.value[ApiProviderProfile.DEFAULT_OPENAI_ID])
+    }
+
+    @Test
+    fun themeModeRoundTripsAllMotionSitesThemes() {
+        val prefs = InMemorySharedPreferences()
+        val exec = QueuedExecutor()
+        val repo = SettingsRepository(prefs, FakeSecretBackend(), exec)
+        exec.runAll()
+
+        for (mode in ThemeMode.entries) {
+            repo.update { it.copy(themeMode = mode) }
+            val reloadedExec = QueuedExecutor()
+            val reloaded = SettingsRepository(prefs, FakeSecretBackend(), reloadedExec)
+            reloadedExec.runAll()
+            assertEquals(mode, reloaded.current.themeMode)
+        }
+    }
+
+    @Test
+    fun legacyThemeModeStringsMigrateCleanly() {
+        val prefs = InMemorySharedPreferences()
+
+        prefs.edit().putString("theme_mode", "OLED_DARK").apply()
+        val darkExec = QueuedExecutor()
+        val darkRepo = SettingsRepository(prefs, FakeSecretBackend(), darkExec)
+        darkExec.runAll()
+        assertEquals(ThemeMode.DUNELIGHT, darkRepo.current.themeMode)
+
+        prefs.edit().putString("theme_mode", "LIGHT").apply()
+        val lightExec = QueuedExecutor()
+        val lightRepo = SettingsRepository(prefs, FakeSecretBackend(), lightExec)
+        lightExec.runAll()
+        assertEquals(ThemeMode.NEXAR, lightRepo.current.themeMode)
+
+        prefs.edit().putString("theme_mode", "UNKNOWN_OLD").apply()
+        val fallbackExec = QueuedExecutor()
+        val fallbackRepo = SettingsRepository(prefs, FakeSecretBackend(), fallbackExec)
+        fallbackExec.runAll()
+        assertEquals(ThemeMode.SYSTEM_ADAPTIVE, fallbackRepo.current.themeMode)
     }
 }
